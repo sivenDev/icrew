@@ -1048,3 +1048,341 @@ bot 记录 `briefVersion`；低于当前版本的 bot 不能加入群（API 返�
 
 同 10.13：Claude Code 先改契约、Server、CLI 和 FakeHerdr（fake 支持 `agent: codex`、Codex 风格的权限屏幕和 turn 计数），agy 做界面（agent 选择、relay 消息样式、⌘K 搜索与跳转），
 最后交叉评审、真机冒烟。
+
+## 12. P2b 实现规格（第二批：接管已运行的 Agent）
+
+> **定稿（第四稿，2026-12-10）**：吸收第三轮 agy 8 条、codex 8 条（锁不嵌套、放开的步骤顺序和拉取屏障、未知结果的终端隔离、按终端固定的结束标记、删除同步完成、跨文件提交点、hello 条件提交、ingest 先去重再查代次、ps 的 locale）。按 P2a 的做法不再开新一轮规格评审，剩下的留到代码交叉评审时核对。
+>
+> 第三稿（2026-12-10）。第二稿按第一轮评审（agy 19 条、codex 12 条）重写；第三稿按第二轮评审（agy 14 条、codex 10 条）把接管整理成**一个状态机**：
+> 所有改变绑定的操作走同一把锁、在途发送先登记再校验、对账不碰本进程正在跑的任务、放开后写的消息按代次拒收、保护行的结束标记每次接管固定并从正文里剔除、
+> 检查 Agent 的父进程是不是支持的 shell。评审原文：`docs/reviews/p2b-takeover-spec-review.md`。
+> 代码里叫 **takeover**（接管），和现有的 `adopt()`（Server 重启后接回自己起的终端）区分开。
+
+用户在 herdr 里开着的 Claude Code / Codex 会话，直接变成 Crew 里的 bot：**不重启、保留它已有的上下文**，
+之后可以在手机上单聊、拉进群、和别的 bot 互发消息。用户随时可以「放开」，终端原样还给用户。
+
+### 12.1 实测（hc 0.1.23，2026-12-10，测试终端 `crew-test-adopt`、`crew-test-if`、`crew-test-guard`）
+
+- 用户自己开的终端是 shell（`argv: ["/bin/zsh","-l"]`），Agent 是它的**前台进程**：`terminal.get` / `terminal.list`（RPC 返回完整记录）的
+  `foreground = {argv, cwd, name, pid}`，例如 `["claude","--permission-mode","bypassPermissions"]`、`["codex","-c",…]`。`status.app` 是 `claude-code` / `codex`。
+  另有 `title`、`labels`（herdr 界面的 `where: "ihanzi / 1"` 等）、`parent`、`template`。`terminal.list` 一次返回本机和所有已连接机器的终端（没有 `on` 参数）。
+- **Agent 退出后终端不会结束**：前台变回 shell，hc 推 `foreground` 事件和 `status: null`。此时 `terminal.send` 的文字会被 **shell 当成命令执行**。
+- 空闲的 Claude / Codex 会话报 `done` 或 `idle`（本机 6 个会话），`reported: true`。
+- `terminal.label` 给已有终端加/删标签（`key=` 删除）。加上 `crew=1` 后，按 `crew=1` 过滤的订阅立即收到 `labels` 事件（带完整记录），之后 status / turn / foreground 事件照常推送。
+- Agent 进程（Claude 的 Bash 工具、Codex 模型执行的命令）里有 `HC_TERMINAL_ID`；**远程机器上是那台机器自己的短地址**（agent103 上是 `t24`）。
+- `terminal.send`：**先等终端前的人发出或清空草稿（最多 60 秒），否则等约 3 秒安静期，再粘贴并回车**。`if` 只接受 `idle` / `working`，调用时状态不符直接 `status_mismatch`。
+  等待期间 Agent 退出时 `if` 能否拦住，**没有验证**（`hc keys` 模拟不出真人草稿），所以不依赖它。
+- **保护行**（经真实 `terminal.send` 发进 zsh 验证）：第一行 `: <<'CREW-…'` 让 shell 把后面全部当成 heredoc，`echo`、`touch`、`$(…)`、反引号、不配对的引号都没执行；
+  第二条消息接着落进去也只是继续当 heredoc。**但如果后面的文字里有一行正好等于结束标记，heredoc 会提前结束**（实测：第二条消息里放了第一条的标记，之后的内容进入解析，
+  这次只是碰巧整体语法错误才没执行）。所以结束标记**按终端固定**（同一个终端的所有绑定共用，跨代次也不变），并从发出的每条正文里剔除（12.6）。
+- `ps -A -o pid=,ppid=,comm=` 本机和 agent103 都可用；`comm` 可能是完整路径（可能含空格）或带前导 `-`（登录 shell 是 `-zsh`）。一律 `LC_ALL=C TZ=UTC` 运行，进程表按 `^\s*(\d+)\s+(\d+)\s+(.+)$` 解析；`lstart` 去掉首尾空白再比较。
+- ibot：manager 终端记在 `<ibot>/runs/manager.json`（`{"terminal": "t24", …}`，那台机器的短地址）；worker、引擎、面板终端带 `ibot.run` / `ibot.role` 标签。
+
+### 12.2 不变式
+
+1. **Crew 只 kill / rm 自己起的终端。** 从这一批起，`terminal.run` 一律打 `crew.own=1`；kill / rm 只经过 `killOwnTerminal(address)`：先 `terminal.get`，
+   **成功且看到 `crew.own=1`** 才杀，读不到（超时、离线、`unavailable`）就不杀、留给下次对账。接管从不打 `crew.own`，带 `crew.own` 的终端也不能被接管（12.5）。
+   - 兼容补标：在 `reconcile` 入口（启动对账、事件重连、机器恢复都跑，且在任何 `killOwnTerminal` 之前），对 live 和 finished 的终端，满足全部条件就补打 `crew.own=1`：
+     地址等于某个 `origin: 'crew'` bot 的 `terminal`；名字是 `crew-<id>`；`crew.bot=<id>`；没有 `crew.takeover`；不在任何接管记录里；`basename(argv[0])` 是 claude / codex。不满足的一律不杀。
+2. **不往 shell 里执行任何东西。** 两层：发送前核对前台进程（12.6）；万一在途期间 Agent 退出、文字落进 shell，保护行让 shell 一行都不执行。
+   保护行只对 sh / bash / zsh / dash 验证过，所以**Agent 的父进程必须是这几种 shell 之一**（或 Agent 就是终端的根进程，退出时终端直接结束）。剩余后果是 shell 停在 `heredoc>`（Ctrl-C 即可），界面写明。
+3. **接管只能由用户在界面上明确选择终端并确认没有别的程序在控制它**；bot 发不起接管。
+
+### 12.3 状态机
+
+**持久化**：`~/.crew/takeovers.json` = `{ nextGen, bindings: TakeoverBinding[], delimiters: Record<规范终端地址, string> }`（原子写；启动时 `nextGen = max(保存值, 最大 gen + 1)`，代次跨重启不复用）。
+
+```ts
+interface TakeoverBinding {
+  botId: string
+  gen: number              // 每次接管 / 重新接管 / 换终端都是新的
+  machine: string | null   // null = 本机
+  terminal: string         // hc 的规范地址（本机 "t8n"，远程 "agent103/t24"）
+  short: string            // 那台机器上的短地址 = HC_TERMINAL_ID = 绑定文件名
+  pid: number              // 接管时前台 Agent 的进程号
+  pidStart: string         // 进程启动时间（LC_ALL=C TZ=UTC ps -o lstart=，trim），和 pid 一起识别「还是不是那个进程」
+  agent: 'claude' | 'codex'
+  tokenHash: string | null // 这个绑定的 botToken（接管 bot 的 token 只存在这里，不写 bot.json）
+  state: 'binding' | 'ready' | 'releasing' | 'cleanup'
+  forDelete?: boolean      // 删除 bot 引起的放开：不做最后拉取（会话已归档）
+  quarantineUntil?: string // 有结果未知的发送或按键：到这个时间之前终端不能被重新认领（12.6）
+  since: string
+}
+```
+
+| 状态 | 含义 | 允许发送（12.6） | 接受 outbox（12.4） |
+|---|---|---|---|
+| `binding` | 已认领终端，在握手 | 接管说明、审批按键、审批附言 | 只接受这个 gen 的 `hello` |
+| `ready` | 正常工作 | 全部 | 这个 gen 的全部 |
+| `releasing` | 放开中：等在途 → 解绑 → 最后一次完整拉取 | 不发 | 这个 gen 的全部（直到最后一次完整拉取成功） |
+| `cleanup` | 拉取已完成或不需要，只剩标签 / 绑定文件没清掉，或在隔离期内 | 不发 | 不接受 |
+
+- 一个 bot 最多一条 `binding` / `ready` / `releasing`；`cleanup` 可以多条（含已删 bot 的）。**对账以这份记录为准，不靠终端标签**。
+- **结束标记** `delimiters[terminal]`：第一次认领这个终端时生成 `CREW-<16 位随机 hex>`，之后同一终端的所有绑定都用它（12.6 的剔除因此跨代次有效），不删除。
+- **接管锁** `takeoverOps`（一把全局互斥锁，**不可重入、不嵌套**）：只包住「重读一条记录 → 判断 → 改内存和磁盘 → 可能的一两个短 RPC（打 / 摘标签、写 / 删绑定文件）」。
+  不在锁里等握手、等在途发送、等 hello、等拉取，也不在锁里调用任何会再次取锁的函数。需要放开时，锁里只做状态转换 `beginRelease`（改 `releasing`、登记任务），
+  出锁后由每个 bot 唯一的后台任务 `finishRelease(id)`（单飞：已在跑就不再起）完成后续步骤。
+- **终端占用表** `terminalOwner: Map<规范地址, {botId, gen}>`：由非 `cleanup` 的记录、以及隔离期未过的 `cleanup` 记录重建；认领时在锁里登记。
+  事件路由 `botByTerminal` 先查这张表（修掉现有「先匹配到已停止的旧 bot」的问题），Crew 自己起的终端照旧按 `rt.terminal` 匹配。
+- **本进程任务**：`rt.takeoverTask: {kind: 'binding' | 'releasing', gen} | null`。对账遇到本进程正在跑的 `binding` / `releasing` 记录**跳过**；只处理重启遗留的。
+- **解绑** `unbind(binding)`（在锁里，幂等）：`terminal.get` → 只有 `crew.gen` 等于这条记录的 gen 时，一次 `terminal.label` 摘掉 `crew`、`crew.bot`、`crew.takeover`、`crew.gen`
+  （终端 `not_found` 视为已摘）→ 条件删除绑定文件（12.4）→ 两步都成功才返回成功；失败（离线、超时）返回失败，记录状态不变，之后重试。
+- **跨文件提交点**：bot.json 和 takeovers.json 是两个文件，规定写入顺序，**takeovers.json 的状态是唯一的提交点**：
+  - 认领：先写 takeovers.json（`binding`），再写 bot.json；bot.json 写失败 → 锁里 `beginRelease`（新建的 bot 不保留，见 12.8）。
+  - 握手成功：先写 bot.json（`briefVersion`、`lastTakeover`、`wantRunning: true`），**最后**写 takeovers.json `ready`。在这之间崩溃 → 重启看到的仍是 `binding` → 放开。
+  - 对账接回 `ready` 前核对：bot 存在、`origin: 'takeover'`、`wantRunning`、`briefVersion` 已写；任一不满足 → 放开。
+
+### 12.4 绑定文件、CLI 和 outbox 代次
+
+- 绑定文件 `~/.crew/term/<short>`：`bot=<id>`、`gen=<gen>`、`url=<publicUrl>`、`token=<botToken>` 四行。
+  `MachineOps.writeSecretAtomic`：先用 `machine.exec` 跑一段 sh（`umask 077`；`~/.crew/term` 必须是目录且不是符号链接，否则失败；`mktemp` 建临时文件并 `chmod 600`，输出临时路径），
+  再用 `file.write` 写入内容（**token 不进命令行参数**，不会出现在 `ps` 里），最后 `mv -f` 覆盖。
+- **条件删除** `removeIfBound(on, short, botId, gen)`：只有文件里 `bot=`、`gen=` 两行都精确等于才删（sh 逐行比较，不用子串匹配）。`cleanupRemote`（删 bot）删 `~/.crew/term/` 下 `bot=` 精确等于这个 bot 的文件。
+- `crew.sh`（`CREW_CLI_VERSION = 4`）身份解析：
+  1. `HC_TERMINAL_ID` 符合 `^t[0-9a-z]{1,12}$` 且 `~/.crew/term/$HC_TERMINAL_ID` 存在 → **绑定模式**：`bot`、`gen`、`url`、`token` 全部来自文件，不和环境变量混用；
+  2. 否则用环境变量 `CREW_BOT` / `CREW_URL` / `CREW_TOKEN`（Crew 自己起的 bot）；
+  3. 都没有 → 退出 2：「这个终端不在 Crew 里，不要再执行 crew 命令」。
+  解析：`while IFS= read -r line || [ -n "$line" ]`，去掉行尾 `\r`，`${line#bot=}` 这类参数展开取值，只认这四个键，**不 `eval`、不 `source`**；
+  `bot` 按 bot id 规则校验，`gen` 必须是数字，`url` 必须 `http://` 或 `https://` 开头，`token` 只能是 `[A-Za-z0-9_-]`；不合格 → 退出 2。notify 的 curl 在 URL 前加 `--`。
+- **outbox 代次**：绑定模式写出的每个文件都加头 `gen: <gen>`；环境模式不加。Server 拉取时：
+  - **先去重再查代次**：`(botId, botMsgId)` 已入库（会话里或转发账本里）→ 照旧当成已处理，直接删文件（删文件失败后重读的情况）；
+  - `origin: 'takeover'` 的 bot：新文件必须带 `gen`，且按 12.3 的表这个 gen 此刻接受这种文件；否则移到 rejected，DM 里 notice「放开之后写的消息没有送达」（`hello`、`pass` 被拒不发 notice）。
+  - `origin: 'crew'` 的 bot：带 `gen` 的文件拒收。
+  **放开的截止点是最后一次完整拉取成功**：在那之前落盘的（带这个 gen）都收下，之后落盘的都拒收。同一绑定内无法区分「点放开之前」和「之后几秒」写的，所以界面上写「放开完成前写的消息仍会送达」。
+  换终端后旧会话写出的消息带旧 gen，被拒；转发标记和 whoami 虽然仍按 bot 共用文件，但旧会话已经没有能被接受的身份。
+- 信任边界不变（7.4）：同一系统用户的进程能读绑定文件、能伪造 `HC_TERMINAL_ID`、也能设环境变量冒充别的 bot，和它能直接写别的 bot 的 outbox 一样，是已接受的。
+
+### 12.5 候选列表
+
+`GET /api/takeover/candidates` → `{ candidates: TakeoverCandidate[], hidden: HiddenTerminal[] }`。一次 `terminal.list`（不带 `all`、不带标签）；
+每台涉及的机器跑一次 `ps -A -o pid=,ppid=,comm=`（5 秒超时）拿进程表。逐个终端判断，**按顺序取第一个不满足的原因**：
+
+| 条件 | 不满足 |
+|---|---|
+| `state: live`；前台是 Agent：`basename(foreground.argv[0])` 是 claude / codex，或 `argv[0]` 是 node 时看 `argv[1]`，或路径含 `/claude/versions/`；`status.app` 非空时必须与之对应 | 不列（普通 shell、npm、python…） |
+| `status.state` 是 idle 或 done | hidden：「正在工作」「等审批」「出错了」「没有上报状态（可能停在启动确认界面）」 |
+| Agent 的父进程（进程表里 `ppid` 对应的 `comm`，去掉路径和前导 `-`）是 sh / bash / zsh / dash，或 Agent 就是终端的根进程；进程表取不到 → 不通过 | hidden：「Agent 是从 <x> 里启动的，暂不支持」「无法确认 Agent 的父进程」 |
+| 没有 `crew.own`、`crew.bot` 标签，不在 `terminalOwner` 里 | hidden：「已经是 Crew 的 bot（<id>）」 |
+| 没有 `ibot.` 开头的标签；名字和模板不是 `ibot`、不以 `ibot-` 开头 | hidden：「ibot 的终端」 |
+| ibot manager 检查通过（见下） | hidden：「ibot 的 manager」或「无法确认是不是 ibot 的 manager（<原因>）」 |
+| `parent` 为空 | hidden：「由 <parent> 启动的子终端，可能有程序在控制它」 |
+| 没有 `crew.takeover=no` 标签 | hidden：「已设置不接管」 |
+
+**ibot manager 检查**（fail-closed）：`config.ibotRunsDirs`（`Record<机器名, runs 目录>`，本机用 core 名；`CrewConfig` 正式加这个字段，`loadOrInitConfig` 保留）配了这台机器时，
+`file.read <dir>/manager.json`（5 秒超时）：明确不存在 → 通过；读到且 `terminal`（去掉机器前缀）等于这个终端的短地址 → 「ibot 的 manager」；
+出错、超时、JSON 坏 → 这台机器上的候选**全部**进 hidden，接管请求 503。没配的机器不做这项检查。
+**无法识别的控制者**：除了 ibot，Crew 认不出别的程序是否在控制一个终端，所以接管请求**总是**要求 `confirmNotControlled: true`（界面必勾）。
+
+```ts
+interface TakeoverCandidate {
+  terminal: string; machine: string | null; short: string; agent: 'claude' | 'codex'
+  cwd: string                 // foreground.cwd
+  where?: string; title: string
+  argv: string[]              // foreground.argv，最多 20 项、每项截到 200 字
+  state: 'idle' | 'done'
+  permission: { mode: 'default' | 'acceptEdits' | 'bypass'; note: string }   // 从 argv 推测，只用于提示
+}
+interface HiddenTerminal { terminal: string; machine: string | null; agent: 'claude' | 'codex'; cwd: string; where?: string; title: string; reason: string }
+```
+
+`permission` 推测：Claude `--dangerously-skip-permissions`、`--permission-mode[= ]bypassPermissions` → `bypass`；`acceptEdits` 同理；其余 `default`。
+Codex 分开看审批策略（`-a` / `--ask-for-approval`）和沙箱（`-s` / `--sandbox`）：`--dangerously-bypass-approvals-and-sandbox` / `--yolo` → `bypass`；
+其余 `default`，`note` 写清两项（如「审批：never；沙箱：workspace-write——crew 可能写不了 outbox，握手会失败」「审批：on-request；沙箱：workspace-write——第一次执行 crew 会弹审批」）。
+
+### 12.6 往接管终端发东西（统一入口 `sendToTakeover`）
+
+DM、群回合提示、转发回合、审批附言、接管说明——**所有**发往接管终端的文字、以及审批按键，只走这一个入口：
+
+1. **同步登记**（任何 `await` 之前）：记录必须是这个 bot 的、gen 没变、状态允许（12.3 的表；审批按键和附言在 `binding` 时也允许，因为 hello 可能弹审批）；把这次操作登记到 `rt.inflight`（计数 + Promise 集合）。
+2. `verifyTakeover(binding)` → 三态：
+   - `ok`：`terminal.get` 成功；标签 `crew=1`、`crew.bot=<id>`、`crew.takeover=1`、`crew.gen=<gen>` 都在；前台 `pid` 等于记录且前台仍是这个 Agent；
+   - `exited`：前台 pid 变了或成了 shell、终端结束 / 不存在、上面任一标签被摘或变了；
+   - `transient`：机器离线、hc 不可达、超时。
+3. **再次同步核对**记录状态和 gen（`verify` 期间可能开始放开），变了就不发，返回 `cancelled`。
+4. 先把正文里的 `\r\n` 和单独的 `\r` 都换成 `\n`（PTY 会把 `\r` 当换行）；第一行加保护行 `: <<'<这个终端的 delimiter>'`；正文里**任何一行**（去掉行尾空白后）等于 delimiter，就在行首加一个空格。缓存状态是 `idle` 时带 `if: 'idle'`。
+5. 发送；`finally` 里从 `rt.inflight` 注销。发送后只有在 `rt.phase === 'running'` 且占用没变时才写回 `lastSend`。
+6. 结果未知（RPC 断线、客户端超时）：在锁里给记录写 `quarantineUntil = 现在 + 5 分钟`（持久化）。
+
+| 调用方 | `exited` | `transient`、`cancelled`、或 send 报 `unavailable` / `status_mismatch` / `blocked` | 结果未知（RPC 断线、超时） |
+|---|---|---|---|
+| DM、转发回合 | 消息回到 `queued`；bot 走「Agent 退出」 | 回到 `queued`，等状态变化再试（同 8.5） | `unknown`，不重发（同 8.5） |
+| 群回合提示 | 本回合按发送失败结束（10.6）；bot 走「Agent 退出」 | 同 10.6 发送失败 | 同 10.6 |
+| 审批附言 | 附言标 `failed`、notice「Agent 已退出，附言没送到」；bot 走「Agent 退出」 | 同 10.9 | 同 10.9 |
+| 审批按键 | 卡片 `expired`，不按键；bot 走「Agent 退出」 | 卡片退回 `pending`，返回 `MACHINE_OFFLINE` / `HERDR_UNAVAILABLE`（同 4.5） | 同 4.5（`failed`） |
+| 接管说明 | 握手失败（12.8） | 握手期间重试，直到 3 分钟截止；`cancelled`（已开始放开）→ 握手任务直接退出 | **不重发**，继续等 hello 到截止 |
+
+（`cancelled` 时：DM、转发消息回到 `queued`，占用若是这次新建的就释放；群回合按发送失败结束；审批附言标 `failed`；审批按键退回 `pending`。）
+
+**结果未知**：hc 客户端超时或断线时，hc 那边是否还会继续等草稿再粘贴、再按键，客户端不知道。所以：
+- 放开「等在途发送」只等到客户端这一侧结束；
+- 记录带 `quarantineUntil` 时，**这个终端 5 分钟内不能被重新认领**（任何 bot 都不行，`terminalOwner` 保留到隔离期结束），避免迟到的文字或按键落进新绑定的会话、被新绑定的身份执行；
+- 隔离期内迟到的文字可能出现在原会话里（Agent 已经没有身份，执行 crew 会报「不在 Crew 里」），或者落进 shell（结束标记按终端固定，保护行挡住）。接受，写进界面提示。
+
+**Agent 退出**（`foreground` 事件里 pid 变了或成了 shell、`verifyTakeover` 返回 `exited`、对账发现同样情况、终端 finished / lost、`labels` 事件里接管标签被摘或 gen 变了）：
+在锁里，记录是 `ready` / `binding` 时 `beginRelease`（12.3），出锁后 `finishRelease`，原因写「<agent> 已经退出（或换成了另一个会话）」或「终端的 Crew 标签被移除」。
+记录已经是 `releasing` / `cleanup`、或找不到记录（Crew 自己摘标签产生的 `labels` 事件）→ 忽略。
+
+### 12.7 接管期间和普通 bot 的差异
+
+- **DM 准入更严**：接管 bot 的 DM 按群回合的准入（`canLease`：没有未结束的执行、不在 working / blocked）才投；终端前的用户自己在让 Agent 干活时，手机上的消息排队。
+  （普通 bot 仍按 8.5：working 时也投。）
+- **终端前的人**：终端里直接输入的（不带 `<crew-…>` 标签）是用户本人，接管说明里写明照常在终端里回答（12.11）。草稿不会被打断（hc 先等草稿）。
+- `/api/bots/:id/screen`：只有记录是 `ready` 时可用；否则 404「已放开，终端已还给用户」。
+- 能力：接管说明含 BRIEF v3 全部规则，`briefVersion = BRIEF_VERSION`，`roomsEnabled`、`relayEnabled` 为 true。
+- 审批卡片、拉取、群回合、转发回合、whoami、搜索：和普通 bot 一样（审批按键走 12.6）。
+
+### 12.8 接管流程
+
+**API**：
+- `POST /api/bots/takeover` `{terminal, id, name, role, persona, confirmNotControlled: true}` → 201 `Bot`，新建 `origin: 'takeover'` 的 bot。
+- `POST /api/bots/:id/takeover` `{terminal, confirmNotControlled: true}` → 202 `Bot`：已有的接管 bot 换到**同一台机器**上的一个终端（也用于「原终端里换成了新会话」），保留会话。
+  前提：bot 是 `origin: 'takeover'`、`stopped`、**没有任何非 `cleanup` 的记录**（旧绑定已完全收尾）、没有未收尾的转发回合。跨机器 → 400（旧机器的 outbox、标记、转发收尾都按 `b.machine` 走，迁移以后再做）。
+- `POST /api/bots/:id/start`（界面「重新接管」）：只在「原终端还在、前台进程 pid 和 pidStart 都和上次相同、满足 12.5」时直接重走后台流程；
+  原终端同一进程但忙 → 409 `BOT_BUSY`；其余（终端没了、换成了新进程、被别人接管）→ 409 `TAKEOVER_UNAVAILABLE`，界面打开候选列表，用户重新选择并确认（走上面的换终端接口）。
+  上次的 `{terminal, pid, pidStart}` 存在 `StoredBot.lastTakeover`。
+
+**请求处理**：
+1. 异步检查（锁外）：`terminal.get` 取规范地址和最新记录，进程表，ibot 检查，按 12.5 判断（不通过 → 400 带原因；ibot 读不到 → 503）；状态 idle / done（否则 409 `BOT_BUSY`）；机器在线。
+   记下 `pid`，`ps -o lstart= -p <pid>` 取 `pidStart`。
+2. **进锁，同步提交**（锁里先重读，全部通过才提交，没有中途让出的余地）：终端不在 `terminalOwner`；新建时 id 不存在且没删除过；换终端时 bot 仍满足上面的前提；
+   终端不在隔离期；分配 `gen = nextGen++`；这个终端还没有 delimiter 就生成一个；登记 `terminalOwner`；`rt.phase = 'starting'`、`rt.takeoverTask = {kind: 'binding', gen}`；
+   先写 takeovers.json（`state: 'binding'`），再写 bot.json（新建或更新 `agent`、`machine`、`cwd`、`permissionMode`、`origin`，`briefedTerminal = null`）。
+   takeovers.json 写失败 → 回滚内存，返回 500；bot.json 写失败 → `beginRelease`，返回 500（新建的 bot 记录不存在，放开后记录直接清掉）。出锁。
+3. 返回 201 / 202，后台握手进入 bot 的生命周期队列。
+
+**后台握手**（`stop` / `DELETE` 可中止；被放开中止时握手任务直接退出，不再做任何清理——清理归 `finishRelease`）：
+1. 锁里（重读：记录仍是这个 gen 的 `binding`）：一次 `terminal.label` 打 `crew=1`、`crew.bot=<id>`、`crew.takeover=1`、`crew.gen=<gen>`；然后设 `rt.terminal`。
+2. 锁外：装 `crew` 脚本 v4；预建目录（outbox、turn、whoami、term）。
+   锁里（同样重读）：生成 botToken，写记录的 `tokenHash`，写绑定文件。（这样放开和写绑定文件不会交错，也不会在放开后把旧绑定写回去。）
+3. 等状态 idle / done（终端前的人可能刚让它干活），截止时间内；然后**建占用**（`occupy` + `persistLastSend`，同 DM 投递），经 `sendToTakeover` 发接管说明（12.11），
+   其中要求 Agent 执行 `$HOME/.crew/bin/crew hello <nonce>`。发送明确失败 → 释放这次的占用，稍后重试；结果未知 → 不重发。
+4. **握手成功 = Server 拉到这个 bot 的 `hello` 文件，`gen` 和 nonce 都对**（3 分钟截止；Codex 沙箱、Claude 非 bypass 时这里会弹一次 crew 的审批卡片，按键在 `binding` 时允许）。
+   这同时验证了：CLI 按绑定文件解析出了正确的 bot、能写 outbox、拉取通。不看「turn 变大」，也不要求回到 idle；之后照常按占用规则等这次执行结束再投下一条。
+   `crew hello <nonce>`：只在绑定模式下可用；nonce 匹配 `^[A-Za-z0-9_-]{1,64}$`；写 outbox 文件，头 `chat: dm-<bot>`、`type: hello`、`gen: <gen>`，正文是 nonce。
+   Server 只用它完成握手，**不入库、不进会话**；不是当前 `binding` 记录的 gen 或 nonce 不对 → rejected（不发 notice）。
+5. **条件提交**：锁里重读，只有记录仍是这个 gen 的 `binding`、`rt.takeoverTask` 仍是这次握手、没有被中止时才继续，否则直接退出。
+   按 12.3 的提交顺序：先写 bot.json（`briefVersion`、`lastTakeover`、`wantRunning: true`），最后写 takeovers.json `ready`；`rt.takeoverTask = null`、`ready`。
+   出锁后 `markWhoami([id])` + `markWhoamiAll()`；DM notice「已接管 <机器>/<短地址>（<where>）」；`resumeRelay`、`kick`、`pull`。
+
+**失败**（超时、`exited`、hello 校验失败）：锁里 `beginRelease`，出锁 `finishRelease`，原因写进 notice；hello 超时时加一句
+「如果终端里的 Agent 不能执行 crew（沙箱或审批策略不允许写 ~/.crew），请换个启动方式后重新接管」。**只有失败和中止才放开，成功路径不放开。**
+新建 bot 的握手失败：bot 保留为 `stopped`（会话里有失败原因），用户可以重新选终端接管或删除。
+
+### 12.9 放开、删除
+
+**放开** = 锁里的 `beginRelease(binding, reason)` + 锁外的 `finishRelease(id)`（用户点「放开」、Agent 退出、握手失败、删除 bot 都走这一套）：
+
+1. `beginRelease`（锁里，同步）：记录 `binding` / `ready` → `releasing`；`rt.takeoverTask = {kind: 'releasing', gen}`；中止进行中的握手；`ready = false`；
+   `approvals.dropBot(id)`，之后 `onStatus` 看到记录是 `releasing` 不再建审批卡片、不再 `kick`；发 `bot.upsert`（界面「放开中」）。**HTTP 在这里返回**（`stop` → 202）。
+   已经是 `releasing` 再调用：no-op。
+2. `finishRelease`（锁外，每个 bot 单飞）：等 `rt.inflight` 全部结束（客户端侧，最长 90 秒）。
+3. 锁里 `unbind`。失败（离线）→ 记录保持 `releasing`，每 30 秒重试第 3 步（机器恢复时立即重试）。
+4. `markStopped(id)`：`rt.phase = 'stopped'`、占用按「终端换了或结束」解除（10.5）、`rt.terminal = null`。
+5. **最后一次完整拉取**（`forDelete` 时跳过）：可等待的拉取屏障——直到某次列目录看到 outbox 里没有这个 bot 的待处理文件为止（含续批）；
+   失败 → 记录保持 `releasing`（这个 gen 仍被接受），每 30 秒重试；成功才继续。
+6. `resumeRelay(id)`：此时 `rt.phase` 已是 `stopped`，转发回合按「终端结束」收尾（屏障 → 清标记 → 账本 done，11.4）。
+7. 锁里：有 `quarantineUntil` 且没过 → 记录改 `cleanup`（隔离期过后由对账删除）；否则删除记录。`terminalOwner` 按 12.3 处理；`rt.takeoverTask = null`；
+   bot（还存在时）`wantRunning = false`、`briefedTerminal = null`；队列保留；DM notice 原因。
+- **不发告别消息**：绑定文件删了以后 Agent 再执行 `crew` 会得到明确的「不在 Crew 里」。
+
+**删除接管 bot**：`DELETE` **同步完成** P1 删除（移出群、归档 DM、写 deletedBotIds、删 bot 记录、发 `bot.removed` / `chat.removed`，返回 **204**，和普通 bot 一样）；
+同时在锁里把它的活跃记录 `beginRelease` 并标 `forDelete: true`（持久化），出锁后 `finishRelease`（跳过最后拉取），之后 `cleanupRemote`。
+重启后对账看到 `forDelete` 的 `releasing` 记录照常继续；bot 已经不存在，不会复活。**终端不动。**
+
+| 操作 | Crew 自己起的 bot | 接管的 bot |
+|---|---|---|
+| 停止 / 放开 | 同现在（经 `killOwnTerminal`） | 放开（202） |
+| 启动 / 重新接管 | 同现在 | 见 12.8 `start` |
+| 删除 | 同现在（204） | 同步删除（204）+ 后台放开 |
+| 打断 | 同 | 同 |
+
+### 12.10 对账（接管部分）
+
+Server 启动、事件重连、`missed`、机器恢复时：**先在锁外**拿记录的快照、做只读探测（`terminal.get`、`ps`），**再逐条进锁**重读记录、判断、转换（不对整轮循环持锁；单台慢机器只拖慢它自己的记录）。
+机器恢复时处理这台机器上的全部记录，包括已删 bot 的。
+
+| 记录 | 本进程有任务（`rt.takeoverTask` 是这个 gen） | 重启遗留 |
+|---|---|---|
+| `binding` | 跳过 | `beginRelease`，notice「接管没完成，可以重新接管」 |
+| `releasing` | 跳过 | 起 `finishRelease`（从第 3 步开始；没有在途发送） |
+| `cleanup` | — | 重试 `unbind`；成功且隔离期已过 → 删记录 |
+| `ready` | — | 见下 |
+
+`ready` 记录：bot 存在且满足 12.3 的接回条件；终端在快照里、四个接管标签齐全、前台 pid 等于记录；
+**启动和重连时**再用 `ps -o lstart=` 核对 `pidStart`——一致 → 接回（`adopt()`，不重新握手；运行中的 `running` 分支同样核对标签和 pid）；
+明确不一致或进程不存在 → `beginRelease`；`ps` 临时失败（离线、超时）→ 保持原状，下次对账再查。
+
+- `ready` 记录的终端**不在 `crew=1` 过滤快照里**：单独 `terminal.get` 确认——标签被摘或 not_found → `beginRelease`；`transient` → 保持原状，稍后再查。
+- 所有放开都走 `finishRelease`，其中的拉取屏障和 `resumeRelay` 保证转发回合不会永久卡住。
+- 快照里带 `crew.takeover=1`、但没有对应记录、也不在 `terminalOwner` 里的终端：用终端自己的 `crew.bot`、`crew.gen` 做一次 `unbind`（摘标签 + 条件删除绑定文件）。
+- 本机的 `deletedBotIds` 清理：Server 启动第一次对账时也对本机跑一遍（现在只对远程机器跑）。
+
+### 12.11 接管说明（`takeoverPrompt`）
+
+和 `briefPrompt` 共用 BRIEF v3 的规则段落，但两处改写，避免和「终端前的用户」冲突：
+
+```
+: <<'<delimiter>'       ← 保护行（12.6）
+<crew-brief bot="<id>" takeover="1">
+从现在起，这个会话也接入了 Crew：你在 Crew 里的身份是「<名字>」（<角色>）。你之前的对话和上下文都保留，照常可用。
+消息有两种来源：
+- 用 <crew-message …>、<crew-turn …>、<crew-relay …> 包起来的来自 Crew（手机或网页上的用户、群聊、别的 bot），规则见下。
+  回复 Crew 里的人必须用 crew 命令；你在终端里打印的内容他们看不到。
+- 没有这些标签、直接在终端里输入的，是坐在终端前的用户本人，照常在终端里回答，不需要 crew 命令。
+Crew 发来的每条消息第一行是 `: <<'CREW-…'`，这是防止误发进 shell 的保护行，忽略它。
+……（BRIEF v3 的规则：crew say / need / pass / message / whoami、信任规则、对外操作先确认）
+现在执行一次：$HOME/.crew/bin/crew hello <nonce>
+执行成功后不需要做别的，也不需要回复。
+</crew-brief>
+```
+
+每条 `<crew-message>` 本来就重申身份和回复命令（8.5），上下文压缩丢了接管说明也不影响后续投递。
+
+### 12.12 契约与适配层
+
+- `packages/shared`：
+  - `Bot.origin: 'crew' | 'takeover'`（存量缺省 `'crew'`）；`Bot.takeover?: { machine, short, where?, state: 'binding' | 'ready' | 'releasing' }`（有非 `cleanup` 记录时才有，界面据此显示终端位置和「放开中」）。
+    接管 bot 的 token 只存在绑定记录里（`StoredBot.tokenHash` 对接管 bot 不用）；`/bot/notify` 按 bot 找当前绑定记录的 `tokenHash` 校验。
+  - `TakeoverCandidate`、`HiddenTerminal`（见 12.5）、`TakeoverCandidatesResponse`；`TakeoverRequest {terminal, id, name, role, persona, confirmNotControlled}`（role / persona 默认 `''`）；
+    `RetakeoverRequest {terminal, confirmNotControlled}`；`ErrorCode` 加 `TAKEOVER_UNAVAILABLE`（409）；`API.takeoverCandidates`、`API.takeover`、`API.botTakeover(id)`。
+  - `terminal` 参数：`^([A-Za-z0-9][A-Za-z0-9._-]{0,63}/)?t[0-9a-z]{1,12}$`；Server 一律以 `terminal.get` 返回的规范地址为准，本机前缀归一为无前缀。
+- `herdr/types.ts`：`HcStatus.app`；`HcTerminal` 加 `argv`（根进程）、`foreground: {argv, cwd, name, pid} | null`、`title`、`parent`、`template`；
+  `HcEvent` 加 `{type:'foreground', address, foreground}`、`{type:'labels', address, labels}`；`HerdrClient` 加 `label(address, labels)`、`list(labels, {all})`、`send(address, text, {if?})`。
+- `MachineOps`：`writeSecretAtomic`、`removeIfBound`、`processTable(on)`、`processStart(on, pid)`。
+- `CrewConfig.ibotRunsDirs?`（`loadOrInitConfig` 保留）。
+- outbox：`type: hello`；`gen:` 头（12.4）。
+- FakeHerdr：shell 终端 + 可切换的前台进程（含 pid）、`foreground` / `labels` 事件、`terminal.label`、`if: 'idle'`、进程表；**记录所有 kill / rm 调用**；
+  投递解析先去掉第一行保护行；CLI 模拟按 `HC_TERMINAL_ID` → 虚拟 `~/.crew/term/<short>` 解析身份并带 `gen`。
+
+### 12.13 测试与冒烟
+
+- **不变式 1**：放开后删除、标签被手动摘掉、摘到一半崩溃、`terminal.get` 失败、删除时机器离线后恢复、对账的每个分支——对接管终端**没有任何 kill / rm 调用**；
+  没有 `crew.own` 的终端在任何路径都不会被杀；带 `crew.own` 的终端不能被接管；存量 Crew 终端（live 和 finished，启动时和机器恢复时）补上 `crew.own` 后照常能被停止。
+- **不变式 2**：前台 pid 变化、变成 shell、任一接管标签被摘后，DM、群回合、转发回合、审批附言、审批按键都不发送；每条文字第一行都是保护行，
+  正文里等于 delimiter 的行被改写；`verify` 期间开始放开 → 不发送；Agent 父进程是 fish / 取不到进程表 → 不能接管。
+- **状态机**：每个状态转换；两个请求同时接管同一终端只有一个成功；同一 bot 同时换两个终端只有一个成功；接管和删除同时发生；放开后用另一个 bot 接管同一终端，事件路由到新 bot；
+  旧记录的 `unbind` 不摘新代次的标签、不删新绑定文件；握手中事件重连不打断握手；放开中事件重连不绕过等待；gen 跨重启不复用。
+- **崩溃恢复**：认领后、打完标签后、写完绑定文件后、发完说明后、收到 hello 后、写完 bot.json 还没写 `ready` 时各崩溃一次，重启后都转入放开、只摘标签和删绑定文件；`ready` 记录 pid 或 pidStart 不符时不接回，`ps` 临时失败时保持；删除后在后台放开途中崩溃，bot 不复活、记录继续收尾。
+- **锁与放开**：对账和 Agent 退出都不会在锁里嵌套取锁；放开中 hello 到达不会把记录改回 `ready`；`cancelled` 的 DM 回到 `queued`；放开中不建审批卡片；放开时最后一次拉取失败 → 保持 `releasing`、消息不丢、恢复后收下；`resumeRelay` 在 `stopped` 之后才调用；结果未知后 5 分钟内这个终端不能被认领；按终端固定的结束标记：同一终端前后两个代次的消息连发进 shell 也不执行；正文里的 `\r` 被规范化。
+- **outbox 代次**：先去重再查代次（已入库的文件重读不报「没有送达」）；放开前写的消息在最后一次拉取时收下；放开后写的、旧代次的、没有 gen 的（接管 bot）、带 gen 的（普通 bot）都被拒；hello 不入库、旧 hello 被拒。
+- **握手**：hello 的 nonce / gen 不对 → 拒绝；hello 超时 → 失败并带沙箱提示；结果未知时不重发说明；握手的占用让后续 DM 等这次执行结束。
+- **候选**：每条 hidden 原因；ibot manager.json 命中、不存在、读取出错（fail-closed，接管请求 503）；登录 shell `-zsh`；status null / error；permission 推测各种写法；`confirmNotControlled` 缺失 400。
+- **其它**：接管 bot working 时 DM 排队、空闲后投递；换终端跨机器 400、同机器保留会话并更新 whoami；放开和删除立即返回 202；放开后 `/screen` 404；`ibotRunsDirs` 经过 `saveConfig` 不丢；
+  审批按键遇到 `transient` 退回 pending；
+  `crew.sh`：绑定文件优先于环境变量、各字段校验、值里的 `$(…)` / 反引号 / `;` 不执行、没有末尾换行和 `\r` 也能解析、绑定模式写 `gen`、hello 只在绑定模式可用、notify 用文件里的 url / token；macOS `sh` 和 Linux `dash` 都跑。
+- **真机冒烟**（`scripts/real-smoke-takeover.ts`）：本机和 agent103 各 `hc run` 一个 `crew-test-takeover-*` 的 `zsh -l` 终端，在里面启动 claude（本机再测一次 codex 沙箱模式）；
+  接管（含 hello 和 crew 审批卡片）→ DM 回复 pong → `crew whoami` → 退出 Agent → bot `stopped`、终端仍是 live 的 shell、标签已摘、绑定文件已删、shell 里没有执行过任何东西 →
+  重新启动 Agent 后经换终端接口重新接管 → 删除 bot → 终端仍在、没有 Crew 标签 → 另测一次：保护行文字经 `terminal.send` 连发两条进 shell，不执行任何东西 → 脚本自己 kill + rm 测试终端。
+  **只接管脚本自己起的 `crew-test-*` 终端**（CLAUDE.md）。
+
+### 12.14 界面要点（给 web）
+
+- 新建 bot 弹窗加「接管正在运行的」页签：按机器分组列出候选（where / title、目录、agent 标记、启动参数、状态、权限推测和 note）；hidden 折叠显示原因；选中后填 id / 名字 / 角色 / 人设。
+- 确认框：必勾「这个会话没有被别的程序（ibot 等）控制」；说明「Crew 会往这个会话里发一段身份说明并让它执行一次 crew hello；Agent 之前的上下文保留」；
+  显示权限 note；bypass 时醒目提示「这个会话不经审批就能执行任何命令」；写明「放开完成前写的消息仍会送达；放开后几分钟内，Crew 发出的最后一条消息仍可能出现在会话里」。
+- bot 资料和列表：「接管」标记、终端位置；`takeover.state === 'releasing'` 时显示「放开中」；按钮「放开」「重新接管」；删除确认写「不会关掉终端」；
+  `TAKEOVER_UNAVAILABLE` 时打开候选列表换终端（只列同一台机器）。
+
+### 12.15 分工
+
+同 11.8：Claude Code 改契约、Server、CLI、FakeHerdr，agy 做界面，之后交叉评审、真机冒烟。
