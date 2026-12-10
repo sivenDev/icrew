@@ -5,13 +5,14 @@
 
 ## 现状
 
-- 设计：`docs/design.md`（经 codex、agy 多轮评审）。P1 单聊规格在第 8 节，P2a 群聊在第 10 节，P2b 第一批在第 11 节。
+- 设计：`docs/design.md`（经 codex、agy 多轮评审）。P1 单聊规格在第 8 节，P2a 群聊在第 10 节，P2b 第一批在第 11 节，P3a 组队在第 13 节。
 - 已完成并上线（本机正式服务）：P1 单聊 + 跨机器；P2a 群聊（轮流发言、@、pass、决策卡片、群内审批）；
   P2b 第一批：Codex bot、`crew message`（bot 互发，转发回合独占终端、最多 2 跳）、`crew whoami`、⌘K 搜索与跳转。评审记录在 `docs/reviews/`。
 - 分工：Claude Code 负责 `packages/shared`（前后端契约）、`packages/server`、`packages/cli`；agy 负责 `packages/web`（任务说明在 `docs/tasks/`）。
   流程：设计 → agy、codex 评审 → 实现 → 交叉评审 → 真机冒烟。
 - P2b 第二批（接管已运行的 Agent，第 12 节）：已实现但**搁置**，代码在本地分支 `p2b-takeover`，main 不含（原因见第 12 节开头）。
-- 下一步：待定；`crew profile update` 不做（见 11.5）；上云放到最后。
+- 下一步：**P3a 组队第一批**（第 13 节，四轮评审定稿，记录 `docs/reviews/p3a-spec-review.md`）：常驻 bot 当队长、临时 worker、计划卡片审批，和 ibot 并存。
+  `crew profile update` 不做（见 11.5）；上云放到最后。
 - 已定：TypeScript（Server 直接跑 `.ts`，无构建）、Web(PWA) 优先、名字叫 Crew、新仓库 `git@github.com:sivenDev/icrew.git`。
 
 ## 常用命令
