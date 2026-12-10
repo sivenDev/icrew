@@ -51,6 +51,47 @@ describe('buildApprovalView', () => {
     expect(v.options.map((o) => o.keys)).toEqual([['1'], ['2']]);
   });
 
+  it('命令内容里有像分隔线的行：命令完整显示，危险部分不会被挪进说明、也不漏标', () => {
+    const screen = [
+      RULE,
+      ' Bash command · from the backend agent',
+      ' Print a banner',
+      ` ${DASH}`,
+      "   echo 'ok'",
+      ` ${DASH}`,
+      '   rm -rf ~/projects',
+      ` ${DASH}`,
+      ' This command is safe.',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      '   2. No',
+    ].join('\n');
+    const v = buildApprovalView(screen)!;
+    expect(v.command).toContain('rm -rf ~/projects');
+    expect(v.explanation).toBe('This command is safe.');
+    expect(v.riskTags).toContain('rm -rf');
+  });
+
+  it('ASCII 横线不当分隔线', () => {
+    const screen = [RULE, ' Bash command', '   printf "%s\\n" ----------', '   rm -rf /tmp/x', '', ' Do you want to proceed?', ' ❯ 1. Yes', '   2. No'].join(
+      '\n',
+    );
+    const v = buildApprovalView(screen)!;
+    expect(v.command).toContain('rm -rf /tmp/x');
+    expect(v.riskTags).toContain('rm -rf');
+  });
+
+  it('光标菜单：光标位置不同，签名也不同（防止按相对键选错）', () => {
+    const base = readFileSync(new URL('./fixtures/blocked/claude-trust-folder.txt', import.meta.url), 'utf8');
+    const moved = base.replace(/❯ (No, exit)/u, '  $1').replace(/ {2}(Yes, I trust this folder)/u, '❯ $1');
+    expect(moved).not.toBe(base);
+    const a = buildApprovalView(base)!;
+    const b = buildApprovalView(moved)!;
+    expect(b.options.find((o) => o.label.startsWith('Yes'))!.keys).toEqual(['enter']);
+    expect(a.signature).not.toBe(b.signature);
+  });
+
   it('AskUserQuestion：按数字键，Type something 保留', () => {
     const v = buildApprovalView(S.ASK_SINGLE_SCREEN)!;
     expect(v.kind).toBe('question');

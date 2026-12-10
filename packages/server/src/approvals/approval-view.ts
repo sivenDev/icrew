@@ -29,7 +29,8 @@ export interface ApprovalView {
 }
 
 const HINT = /enter to confirm|enter to select|esc to cancel|to navigate/iu;
-const DASHED = /^\s*[╌┄┈╍┅┉-]{8,}\s*$/u;
+// 只认 Claude Code 实际画的虚线字符；ASCII '-' 太容易出现在命令内容里
+const DASHED = /^\s*[╌┄┈╍┅┉]{8,}\s*$/u;
 const CURSOR_ROW = /^\s*❯\s+(\S.*?)\s*$/u;
 const PLAIN_ROW = /^\s{2,}(\S.*?)\s*$/u;
 const SOURCE_SPLIT = /^(.*?)\s+·\s+(from .+)$/u;
@@ -65,7 +66,8 @@ export function buildApprovalView(screen: string): ApprovalView | null {
       signature: prompt.signature,
     };
     if (prompt.kind === 'permission') splitPermission(view, screen, prompt.question);
-    view.riskTags = riskTags(view.command ?? view.body.join('\n'));
+    // 扫全部文字：命令、说明、正文。解析被干扰时，危险内容也不会因为落进别的字段而漏标
+    view.riskTags = riskTags([view.command ?? '', view.explanation ?? '', ...view.body].join('\n'));
     return view;
   }
   if (menu) return menu;
@@ -132,7 +134,8 @@ export function parseCursorMenu(screen: string): ApprovalView | null {
       if (/\bexit\b|退出/iu.test(label)) opt.warning = '会让 Agent 退出';
       return opt;
     }),
-    signature: JSON.stringify(['menu', question, labels]),
+    // 按键是相对当前光标算的：光标位置变了，旧卡片的按键会选错，所以光标位置也算进签名
+    signature: JSON.stringify(['menu', question, labels, cur]),
   };
 }
 
@@ -150,7 +153,8 @@ function splitPermission(view: ApprovalView, screen: string, question: string): 
   const region = lines.slice(titleIdx + 1, qIdx < 0 ? undefined : qIdx);
   const dashes = region.map((l, i) => (DASHED.test(l) ? i : -1)).filter((i) => i >= 0);
   if (dashes.length >= 2) {
-    const [a, b] = [dashes[0]!, dashes[1]!];
+    // 第一条到最后一条分隔线之间都算命令：命令内容里即使有像分隔线的行，也会完整显示，不会被截断后当成「说明」
+    const [a, b] = [dashes[0]!, dashes.at(-1)!];
     const desc = region
       .slice(0, a)
       .map((l) => l.trim())
