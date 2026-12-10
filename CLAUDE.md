@@ -10,7 +10,8 @@
   P2b 第一批：Codex bot、`crew message`（bot 互发，转发回合独占终端、最多 2 跳）、`crew whoami`、⌘K 搜索与跳转。评审记录在 `docs/reviews/`。
 - 分工：Claude Code 负责 `packages/shared`（前后端契约）、`packages/server`、`packages/cli`；agy 负责 `packages/web`（任务说明在 `docs/tasks/`）。
   流程：设计 → agy、codex 评审 → 实现 → 交叉评审 → 真机冒烟。
-- 下一步：P2b 第二批（接管已运行的 Agent，规格见第 12 节，已定稿）；`crew profile update` 不做（见 11.5）；上云放到最后。
+- P2b 第二批（接管已运行的 Agent，第 12 节）：已实现但**搁置**，代码在本地分支 `p2b-takeover`，main 不含（原因见第 12 节开头）。
+- 下一步：待定；`crew profile update` 不做（见 11.5）；上云放到最后。
 - 已定：TypeScript（Server 直接跑 `.ts`，无构建）、Web(PWA) 优先、名字叫 Crew、新仓库 `git@github.com:sivenDev/icrew.git`。
 
 ## 常用命令
