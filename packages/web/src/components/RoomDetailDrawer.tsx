@@ -4,6 +4,7 @@ import { ROOM_MAX_MEMBERS, type RoomChat } from '@crew/shared';
 import { ApiRequestError } from '../lib/api.ts';
 import { formatMachineName } from '../lib/format.ts';
 import { useCrew } from '../context/CrewContext.tsx';
+import { AgentBadge } from './AgentBadge.tsx';
 import { StatusDot } from './StatusDot.tsx';
 
 interface RoomDetailDrawerProps {
@@ -199,6 +200,7 @@ export function RoomDetailDrawer({ room, onClose, onDeleted }: RoomDetailDrawerP
                           <div className="flex items-center gap-1.5">
                             <StatusDot state={bot.status.state} size="sm" />
                             <span className="truncate text-sm font-medium text-slate-900">{bot.name}</span>
+                            <AgentBadge agent={bot.agent} />
                             <span className="font-mono text-[11px] text-slate-400">@{bot.id}</span>
                           </div>
                           {!bot.roomsEnabled && !alreadyInRoom ? (

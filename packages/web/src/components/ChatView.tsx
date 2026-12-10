@@ -24,6 +24,7 @@ import {
   Trash2,
   Users,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { ApiRequestError } from '../lib/api.ts';
 import {
@@ -37,6 +38,13 @@ import {
   shouldSubmitOnEnter,
 } from '../lib/format.ts';
 import {
+  getJumpScrollGuards,
+  JUMP_HIGHLIGHT_MS,
+  JUMP_NOTICE_NOT_FOUND,
+  type JumpPhase,
+  type JumpTarget,
+} from '../lib/jump.ts';
+import {
   applyMentionSelection,
   detectMentionQuery,
   filterMentionCandidates,
@@ -45,6 +53,7 @@ import {
 } from '../lib/mentions.ts';
 import { selectSortedApprovals } from '../lib/store.ts';
 import { useCrew } from '../context/CrewContext.tsx';
+import { AgentBadge } from './AgentBadge.tsx';
 import { ApprovalCard } from './ApprovalCard.tsx';
 import { BotDetailDrawer } from './BotDetailDrawer.tsx';
 import { MentionAutocomplete } from './MentionAutocomplete.tsx';
@@ -54,14 +63,29 @@ import { StatusDot } from './StatusDot.tsx';
 
 interface ChatViewProps {
   chatId: string;
+  jumpTarget?: JumpTarget | null;
+  onJumpComplete?: (jumpId: number) => void;
   onBack?: () => void;
   onOpenScreen: (botId: string) => void;
   onOpenApprovals: () => void;
   onChatDeleted: () => void;
 }
 
+type PendingScrollJump =
+  | { jumpId: number; kind: 'message'; messageId: string }
+  | { jumpId: number; kind: 'latest' };
+
+function findMessageElement(container: HTMLElement, messageId: string): HTMLElement | null {
+  for (const el of container.querySelectorAll<HTMLElement>('[data-message-id]')) {
+    if (el.dataset.messageId === messageId) return el;
+  }
+  return null;
+}
+
 export function ChatView({
   chatId,
+  jumpTarget = null,
+  onJumpComplete,
   onBack,
   onOpenScreen,
   onOpenApprovals,
@@ -72,6 +96,7 @@ export function ChatView({
     pendingSendsByChat,
     loadChatInitial,
     loadChatOlder,
+    loadChatForJump,
     sendMessage,
     retryNetworkSend,
     dismissNetworkSend,
@@ -125,6 +150,12 @@ export function ChatView({
   const [showDetail, setShowDetail] = useState(false);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [jumpPhase, setJumpPhase] = useState<JumpPhase>(() =>
+    jumpTarget && jumpTarget.chatId === chatId ? 'loading' : 'idle',
+  );
+  const [pendingScrollJump, setPendingScrollJump] = useState<PendingScrollJump | null>(null);
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const [jumpNotice, setJumpNotice] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const approvalSectionRef = useRef<HTMLDivElement | null>(null);
@@ -132,8 +163,72 @@ export function ChatView({
   const isAtBottomRef = useRef(true);
   const initialScrolledRef = useRef<string | null>(null);
   const prevScrollHeightRef = useRef<number | null>(null);
+  const handledJumpIdRef = useRef<number>(0);
+  const highlightTimerRef = useRef<number | null>(null);
+  const jumpNoticeTimerRef = useRef<number | null>(null);
+  const releaseRafRef = useRef<number | null>(null);
+
+  const activeJump = jumpTarget && jumpTarget.chatId === chatId ? jumpTarget : null;
+  const hasUnhandledJump = Boolean(activeJump && activeJump.jumpId !== handledJumpIdRef.current);
+  const effectiveJumpPhase: JumpPhase = hasUnhandledJump
+    ? jumpPhase === 'idle'
+      ? 'loading'
+      : jumpPhase
+    : jumpPhase;
+  const scrollGuards = getJumpScrollGuards(effectiveJumpPhase);
+  const scrollGuardsRef = useRef(scrollGuards);
+  scrollGuardsRef.current = scrollGuards;
 
   const latestSeq = messages.length > 0 ? messages[messages.length - 1]!.seq : (chat?.lastSeq ?? 0);
+
+  const cancelPendingRelease = useCallback(() => {
+    if (releaseRafRef.current !== null) {
+      cancelAnimationFrame(releaseRafRef.current);
+      releaseRafRef.current = null;
+    }
+  }, []);
+
+  const showTransientJumpNotice = useCallback((notice: string) => {
+    setJumpNotice(notice);
+    if (jumpNoticeTimerRef.current !== null) {
+      window.clearTimeout(jumpNoticeTimerRef.current);
+    }
+    jumpNoticeTimerRef.current = window.setTimeout(() => {
+      setJumpNotice((cur) => (cur === notice ? null : cur));
+      jumpNoticeTimerRef.current = null;
+    }, 6000);
+  }, []);
+
+  const releaseJumpPhaseSoon = useCallback(
+    (jumpId: number) => {
+      cancelPendingRelease();
+      releaseRafRef.current = requestAnimationFrame(() => {
+        releaseRafRef.current = requestAnimationFrame(() => {
+          releaseRafRef.current = null;
+          if (handledJumpIdRef.current === jumpId) {
+            setJumpPhase('idle');
+            onJumpComplete?.(jumpId);
+          }
+        });
+      });
+    },
+    [cancelPendingRelease, onJumpComplete],
+  );
+
+  // Cleanup timers / rAFs on unmount
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (jumpNoticeTimerRef.current !== null) {
+        window.clearTimeout(jumpNoticeTimerRef.current);
+      }
+      if (releaseRafRef.current !== null) {
+        cancelAnimationFrame(releaseRafRef.current);
+      }
+    };
+  }, []);
 
   // Tick every 1s in rooms when cycle is active (for waitUntil countdown & 30s result expiry)
   const hasActiveCycle = Boolean(room?.cycle);
@@ -151,33 +246,170 @@ export function ChatView({
     setConfirmDiscard(false);
     setMentionQuery(null);
     setMentionIndex(0);
+    setJumpNotice(null);
+    setHighlightedMessageId(null);
+    setPendingScrollJump(null);
     initialScrolledRef.current = null;
     isAtBottomRef.current = true;
     setShowJumpBottom(false);
   }, [chatId]);
 
-  // Load initial messages page when opening an unloaded chat
+  // Jump-to-message loader (takes over initial load when chat is unloaded; newer jump cancels older)
+  useEffect(() => {
+    if (!activeJump) return;
+    if (handledJumpIdRef.current === activeJump.jumpId) return;
+
+    const { jumpId, messageId, seq } = activeJump;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    cancelPendingRelease();
+    setJumpPhase('loading');
+    setJumpNotice(null);
+    setPendingScrollJump(null);
+    setLoadError(null);
+
+    void loadChatForJump({
+      chatId,
+      messageId,
+      seq,
+      isCancelled: () => cancelled,
+      signal: controller.signal,
+    })
+      .then((outcome) => {
+        if (cancelled || outcome.status === 'cancelled') return;
+
+        if (outcome.status === 'found') {
+          setJumpPhase('scrolling');
+          setPendingScrollJump({ jumpId, kind: 'message', messageId });
+          return;
+        }
+
+        showTransientJumpNotice(outcome.notice);
+        if (outcome.status === 'too_old') {
+          setJumpPhase('scrolling');
+          setPendingScrollJump({ jumpId, kind: 'latest' });
+          return;
+        }
+
+        // not_found: keep loaded window where it is, don't auto-mark read
+        handledJumpIdRef.current = jumpId;
+        initialScrolledRef.current = chatId;
+        isAtBottomRef.current = false;
+        releaseJumpPhaseSoon(jumpId);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        handledJumpIdRef.current = jumpId;
+        showTransientJumpNotice(err instanceof ApiRequestError ? err.message : '定位消息失败');
+        setJumpPhase('idle');
+        onJumpComplete?.(jumpId);
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [
+    activeJump,
+    cancelPendingRelease,
+    chatId,
+    loadChatForJump,
+    onJumpComplete,
+    releaseJumpPhaseSoon,
+    showTransientJumpNotice,
+  ]);
+
+  // Load initial messages page when opening an unloaded chat (skipped while a jump owns loading)
   useEffect(() => {
     if (chatMsgs?.loaded) return;
+    if (effectiveJumpPhase !== 'idle') return;
     setLoadingInitial(true);
     void loadChatInitial(chatId)
       .catch((err) => {
         setLoadError(err instanceof ApiRequestError ? err.message : '加载消息失败');
       })
       .finally(() => setLoadingInitial(false));
-  }, [chatId, chatMsgs?.loaded, loadChatInitial]);
+  }, [chatId, chatMsgs?.loaded, effectiveJumpPhase, loadChatInitial]);
 
-  // Preserve scroll position after prepending older messages
+  // Execute DOM scroll + ~2s highlight AFTER target message commits to DOM
   useLayoutEffect(() => {
+    if (!pendingScrollJump) return;
+    const container = scrollRef.current;
+    if (!container || !chatMsgs?.loaded) return;
+
+    if (pendingScrollJump.kind === 'latest') {
+      const { jumpId } = pendingScrollJump;
+      container.scrollTop = container.scrollHeight;
+      initialScrolledRef.current = chatId;
+      isAtBottomRef.current = false;
+      prevScrollHeightRef.current = null;
+      setShowJumpBottom(false);
+      handledJumpIdRef.current = jumpId;
+      setPendingScrollJump(null);
+      releaseJumpPhaseSoon(jumpId);
+      return;
+    }
+
+    const { jumpId, messageId } = pendingScrollJump;
+    const targetEl = findMessageElement(container, messageId);
+    if (!targetEl) {
+      if (!messagesById[messageId]) {
+        handledJumpIdRef.current = jumpId;
+        setPendingScrollJump(null);
+        showTransientJumpNotice(JUMP_NOTICE_NOT_FOUND);
+        releaseJumpPhaseSoon(jumpId);
+      }
+      return;
+    }
+
+    targetEl.scrollIntoView({ block: 'center', behavior: 'auto' });
+    initialScrolledRef.current = chatId;
+    isAtBottomRef.current = false;
+    prevScrollHeightRef.current = null;
+
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    setShowJumpBottom(distanceFromBottom > 200);
+
+    setHighlightedMessageId(messageId);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+      highlightTimerRef.current = null;
+    }, JUMP_HIGHLIGHT_MS);
+
+    handledJumpIdRef.current = jumpId;
+    setPendingScrollJump(null);
+    releaseJumpPhaseSoon(jumpId);
+  }, [
+    pendingScrollJump,
+    chatId,
+    chatMsgs?.loaded,
+    messages.length,
+    messagesById,
+    releaseJumpPhaseSoon,
+    showTransientJumpNotice,
+  ]);
+
+  // Preserve scroll position after prepending older messages (paused during jump locating)
+  useLayoutEffect(() => {
+    if (!scrollGuards.allowPrependCompensation) {
+      prevScrollHeightRef.current = null;
+      return;
+    }
     const el = scrollRef.current;
     if (!el || prevScrollHeightRef.current === null) return;
     const diff = el.scrollHeight - prevScrollHeightRef.current;
     el.scrollTop += diff;
     prevScrollHeightRef.current = null;
-  }, [messages.length]);
+  }, [messages.length, scrollGuards.allowPrependCompensation]);
 
   // Scroll to bottom on initial load of a chat, and when new messages/approvals arrive while at bottom
+  // (paused during jump locating; jump itself never auto-marks latest as read)
   useLayoutEffect(() => {
+    if (!scrollGuards.allowAutoStickBottom) return;
     const el = scrollRef.current;
     if (!el || !chatMsgs?.loaded) return;
 
@@ -186,7 +418,7 @@ export function ChatView({
       initialScrolledRef.current = chatId;
       isAtBottomRef.current = true;
       setShowJumpBottom(false);
-      if (latestSeq > 0) {
+      if (scrollGuards.allowAutoMarkRead && latestSeq > 0) {
         void markRead(chatId, latestSeq);
       }
       return;
@@ -194,22 +426,34 @@ export function ChatView({
 
     if (isAtBottomRef.current) {
       el.scrollTop = el.scrollHeight;
-      if (latestSeq > 0) {
+      if (scrollGuards.allowAutoMarkRead && latestSeq > 0) {
         void markRead(chatId, latestSeq);
       }
     }
-  }, [chatId, chatMsgs?.loaded, messages.length, pendingSends.length, chatApprovals.length, latestSeq, markRead]);
+  }, [
+    chatId,
+    chatMsgs?.loaded,
+    messages.length,
+    pendingSends.length,
+    chatApprovals.length,
+    latestSeq,
+    markRead,
+    scrollGuards.allowAutoStickBottom,
+    scrollGuards.allowAutoMarkRead,
+  ]);
 
-  // Mark read if chat.lastSeq increases while already at bottom
+  // Mark read if chat.lastSeq increases while already at bottom (paused during jump locating)
   useEffect(() => {
+    if (!scrollGuards.allowAutoMarkRead) return;
     if (!chatMsgs?.loaded) return;
     if (isAtBottomRef.current && latestSeq > 0) {
       void markRead(chatId, latestSeq);
     }
-  }, [chatId, chatMsgs?.loaded, latestSeq, markRead]);
+  }, [chatId, chatMsgs?.loaded, latestSeq, markRead, scrollGuards.allowAutoMarkRead]);
 
   const handleLoadOlder = useCallback(async () => {
     if (loadingOlder || !chatMsgs?.hasMore) return;
+    if (!scrollGuardsRef.current.allowAutoLoadOlderOnScroll) return;
     const el = scrollRef.current;
     if (el) {
       prevScrollHeightRef.current = el.scrollHeight;
@@ -227,9 +471,16 @@ export function ChatView({
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
+    const guards = scrollGuardsRef.current;
 
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const atBottom = distanceFromBottom < 48;
+
+    // During jump locating, ignore programmatic scroll events so we don't mark read or auto-prepend
+    if (!guards.allowAutoMarkRead) {
+      return;
+    }
+
     isAtBottomRef.current = atBottom;
     setShowJumpBottom(!atBottom && distanceFromBottom > 200);
 
@@ -237,7 +488,7 @@ export function ChatView({
       void markRead(chatId, latestSeq);
     }
 
-    if (el.scrollTop < 72 && chatMsgs?.hasMore && !loadingOlder) {
+    if (guards.allowAutoLoadOlderOnScroll && el.scrollTop < 72 && chatMsgs?.hasMore && !loadingOlder) {
       void handleLoadOlder();
     }
   }, [chatId, chatMsgs?.hasMore, handleLoadOlder, latestSeq, loadingOlder, markRead]);
@@ -515,6 +766,7 @@ export function ChatView({
                     >
                       {m ? <StatusDot state={m.status.state} size="sm" /> : null}
                       <span>{m?.name ?? botId}</span>
+                      {m ? <AgentBadge agent={m.agent} /> : null}
                       {phaseText ? (
                         <span
                           className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
@@ -659,6 +911,7 @@ export function ChatView({
                   <h2 className="truncate text-sm font-semibold text-slate-900 sm:text-base">
                     {dmBot?.name ?? chat.title}
                   </h2>
+                  {dmBot ? <AgentBadge agent={dmBot.agent} /> : null}
                   {dmBot ? (
                     <span className="hidden rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 sm:inline">
                       {formatMachineName(dmBot)}
@@ -806,6 +1059,34 @@ export function ChatView({
 
       {/* Message stream */}
       <div className="relative flex-1 overflow-hidden">
+        {/* Jump locating indicator / jump notice banner */}
+        {effectiveJumpPhase === 'loading' ? (
+          <div className="pointer-events-none absolute inset-x-0 top-3 z-20 flex justify-center px-3">
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-white/95 px-3 py-1 text-xs font-medium text-indigo-700 shadow-md backdrop-blur-xs">
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              <span>正在定位消息…</span>
+            </div>
+          </div>
+        ) : jumpNotice ? (
+          <div className="absolute inset-x-0 top-3 z-20 flex justify-center px-3">
+            <div
+              role="status"
+              className="inline-flex items-center gap-2 rounded-full border border-amber-300 bg-amber-50/95 px-3.5 py-1.5 text-xs font-medium text-amber-950 shadow-md backdrop-blur-xs"
+            >
+              <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              <span>{jumpNotice}</span>
+              <button
+                type="button"
+                onClick={() => setJumpNotice(null)}
+                aria-label="关闭提示"
+                className="rounded-full p-0.5 text-amber-700 hover:bg-amber-200/70"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div
           ref={scrollRef}
           onScroll={handleScroll}
@@ -817,7 +1098,7 @@ export function ChatView({
               <div className="flex justify-center pb-1">
                 <button
                   type="button"
-                  disabled={loadingOlder}
+                  disabled={loadingOlder || effectiveJumpPhase !== 'idle'}
                   onClick={() => void handleLoadOlder()}
                   className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-600 shadow-2xs hover:bg-slate-50 disabled:opacity-50"
                 >
@@ -831,10 +1112,10 @@ export function ChatView({
               </div>
             ) : null}
 
-            {loadingInitial && messages.length === 0 ? (
+            {(loadingInitial || effectiveJumpPhase === 'loading') && messages.length === 0 ? (
               <div className="flex items-center justify-center gap-2 py-16 text-xs text-slate-400">
                 <Loader2 className="h-4 w-4 animate-spin" />
-                <span>正在加载会话记录…</span>
+                <span>{effectiveJumpPhase === 'loading' ? '正在定位消息…' : '正在加载会话记录…'}</span>
               </div>
             ) : loadError ? (
               <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-center text-xs text-rose-700">
@@ -855,18 +1136,27 @@ export function ChatView({
 
             {timelineItems.map((item) =>
               item.kind === 'message' ? (
-                <MessageItem
+                <div
                   key={item.key}
-                  message={item.message}
-                  fallbackBotName={dmBot?.name ?? chat.title}
-                  botStatus={dmBot?.status}
-                  bots={store.bots}
-                  chats={store.chats}
-                  approvals={store.approvals}
-                  messagesById={messagesById}
-                  isRoom={isRoom}
-                  onRetryDeliveredFailed={handleRetryDeliveredFailed}
-                />
+                  data-message-id={item.message.id}
+                  className={`rounded-2xl transition-colors duration-500 ${
+                    highlightedMessageId === item.message.id
+                      ? '-mx-2 bg-amber-100/75 px-2 py-1.5 ring-2 ring-amber-400'
+                      : ''
+                  }`}
+                >
+                  <MessageItem
+                    message={item.message}
+                    fallbackBotName={dmBot?.name ?? chat.title}
+                    botStatus={dmBot?.status}
+                    bots={store.bots}
+                    chats={store.chats}
+                    approvals={store.approvals}
+                    messagesById={messagesById}
+                    isRoom={isRoom}
+                    onRetryDeliveredFailed={handleRetryDeliveredFailed}
+                  />
+                </div>
               ) : (
                 <ApprovalCard
                   key={item.key}

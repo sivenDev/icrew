@@ -92,7 +92,16 @@ try {
   await hc.exec(remote, ['mkdir', '-p', remoteDir]);
 
   await crew.createBot({ id: CX, name: 'CodexTest', role: '冒烟测试', persona: '', agent: 'codex', machine: null, cwd: localDir, permissionMode: 'default' });
-  await crew.createBot({ id: CL, name: 'ClaudeTest', role: '冒烟测试', persona: '', agent: 'claude', machine: remote, cwd: remoteDir, permissionMode: 'default' });
+  await crew.createBot({
+    id: CL,
+    name: 'ClaudeTest',
+    role: '冒烟测试',
+    persona: '',
+    agent: 'claude',
+    machine: remote,
+    cwd: remoteDir,
+    permissionMode: 'default',
+  });
   for (const id of [CX, CL]) await until(`${id} 就绪`, () => idle(id) && dm(id).some((m) => m.text.includes('已就绪')), 240_000);
   log('✅ 两个 bot 就绪');
 

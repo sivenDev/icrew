@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeftRight,
   Check,
   Clock,
   CornerDownRight,
@@ -14,6 +15,12 @@ import type { Approval, Bot, BotStatus, Chat, Message } from '@crew/shared';
 import type { LocalPendingSend } from '../context/CrewContext.tsx';
 import { formatFullTime, getQueuedReason, parseApprovalReplyId } from '../lib/format.ts';
 import { segmentTextByMentions } from '../lib/mentions.ts';
+import {
+  classifyMessageRenderKind,
+  getRelayDeliveryView,
+  getRelayHeaderInfo,
+} from '../lib/messages.ts';
+import { AgentBadge } from './AgentBadge.tsx';
 import { NeedCardView } from './NeedCardView.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
@@ -41,16 +48,17 @@ export function MessageItem({
   onRetryDeliveredFailed,
 }: MessageItemProps) {
   const [confirmUnknownResend, setConfirmUnknownResend] = useState(false);
+  const renderKind = classifyMessageRenderKind(message);
 
   // Need decision card (both DM and Room)
-  if (message.type === 'need' && message.need) {
+  if (renderKind === 'need' && message.need) {
     const askerId = message.from.id;
     const askerName = (askerId ? bots[askerId]?.name : undefined) ?? askerId ?? fallbackBotName;
     return <NeedCardView message={message} askerName={askerName} />;
   }
 
   // System / Notice message
-  if (message.type === 'notice' || message.from.kind === 'system') {
+  if (renderKind === 'notice') {
     return (
       <div className="my-2 flex justify-center px-2">
         <div className="max-w-[90%] rounded-full border border-slate-200/90 bg-slate-100/90 px-3.5 py-1 text-center text-xs leading-relaxed text-slate-600">
@@ -63,8 +71,97 @@ export function MessageItem({
     );
   }
 
+  // Bot→Bot relay message (safe Markdown, delivery status, NO retry/resend button)
+  if (renderKind === 'relay') {
+    const relayInfo = getRelayHeaderInfo(message, bots);
+    const deliveryView = getRelayDeliveryView(message, botStatus);
+
+    return (
+      <div className="flex flex-col items-start" data-message-kind="relay">
+        <div className="mb-1 flex flex-wrap items-center gap-1.5 px-1 text-[11px] text-slate-500">
+          <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-700 text-[10px] font-bold text-white">
+            {relayInfo.senderName.slice(0, 2).toUpperCase()}
+          </span>
+          <span className="font-semibold text-sky-900">{relayInfo.senderLabel}</span>
+          {relayInfo.senderBot ? <AgentBadge agent={relayInfo.senderBot.agent} /> : null}
+          <span className="inline-flex items-center gap-0.5 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-800">
+            <ArrowLeftRight className="h-2.5 w-2.5" />
+            <span>bot 消息</span>
+          </span>
+          {relayInfo.isReply ? (
+            <span
+              title="第 2 跳回复（已达转发上限）"
+              className="rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800"
+            >
+              回复
+            </span>
+          ) : null}
+          <span className="text-slate-400 tabular-nums">{formatFullTime(message.ts)}</span>
+        </div>
+
+        <div className="max-w-[92%] rounded-2xl rounded-tl-md border border-sky-200/90 bg-sky-50/55 px-4 py-3 text-sm text-slate-800 shadow-xs sm:max-w-[82%]">
+          <SafeMarkdown content={message.text} mentions={message.mentions} />
+        </div>
+
+        {deliveryView ? (
+          <div className="mt-1 flex flex-wrap items-center gap-1.5 px-1 text-[11px]">
+            {deliveryView.tone === 'queued' ? (
+              <span
+                title={deliveryView.note}
+                className="inline-flex items-center gap-1 font-medium text-amber-600"
+              >
+                <Clock className="h-3 w-3 shrink-0" />
+                <span>{deliveryView.label}</span>
+              </span>
+            ) : null}
+            {deliveryView.tone === 'sending' ? (
+              <span
+                title={deliveryView.note}
+                className="inline-flex items-center gap-1 text-slate-500"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                <span>{deliveryView.label}</span>
+              </span>
+            ) : null}
+            {deliveryView.tone === 'delivered' ? (
+              <span
+                title={deliveryView.note}
+                className="inline-flex items-center gap-1 text-emerald-600"
+              >
+                <Check className="h-3 w-3 shrink-0" />
+                <span>{deliveryView.label}</span>
+              </span>
+            ) : null}
+            {deliveryView.tone === 'failed' ? (
+              <span
+                title={deliveryView.note}
+                className="inline-flex items-center gap-1 font-medium text-rose-600"
+              >
+                <AlertCircle className="h-3 w-3 shrink-0" />
+                <span>
+                  {deliveryView.note ? `${deliveryView.label}：${deliveryView.note}` : deliveryView.label}
+                </span>
+              </span>
+            ) : null}
+            {deliveryView.tone === 'unknown' ? (
+              <span
+                title={deliveryView.note}
+                className="inline-flex items-center gap-1 font-medium text-amber-700"
+              >
+                <AlertCircle className="h-3 w-3 shrink-0" />
+                <span>
+                  {deliveryView.note ? `${deliveryView.label}：${deliveryView.note}` : deliveryView.label}
+                </span>
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
+
   // User message
-  if (message.from.kind === 'user') {
+  if (renderKind === 'user') {
     const approvalReplyId = parseApprovalReplyId(message.replyTo);
     const isApprovalNote = approvalReplyId !== null;
     const repliedNeedMsg =
@@ -223,7 +320,8 @@ export function MessageItem({
 
   // Bot message (safe Markdown, zero raw HTML, zero action buttons)
   const speakerId = message.from.id;
-  const speakerName = (speakerId ? bots[speakerId]?.name : undefined) ?? speakerId ?? fallbackBotName;
+  const speakerBot = speakerId ? bots[speakerId] : undefined;
+  const speakerName = speakerBot?.name ?? speakerId ?? fallbackBotName;
   const isLate = Boolean(message.turn && !message.turn.current);
   const redirectedRoomTitle = message.redirectedFrom
     ? (chats[message.redirectedFrom]?.title ?? message.redirectedFrom)
@@ -238,6 +336,7 @@ export function MessageItem({
           </span>
         ) : null}
         <span className="font-medium text-slate-700">{speakerName}</span>
+        {speakerBot ? <AgentBadge agent={speakerBot.agent} /> : null}
         <span className="text-slate-400 tabular-nums">{formatFullTime(message.ts)}</span>
         {isLate ? (
           <span

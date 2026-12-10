@@ -1389,11 +1389,11 @@ export class Crew {
     if (this.chats.has(dm)) await this.chats.update(dm, m.id, { delivery: outcome.delivery, ...(outcome.note ? { deliveryNote: outcome.note } : {}) });
     this.emitBot(id);
     if (outcome.delivery === 'queued' || outcome.delivery === 'failed') {
-      // 明确没送进去：不等执行结束，直接收尾
+      // 明确没送进去：不等执行结束，直接收尾。先定好重试时间 / 先判停止，收尾里的 pump 才不会立刻把下一条往坏终端里发（agy 评审）
       if (outcome.delivery === 'queued') this.retryLater(id, rt);
+      if (outcome.delivery === 'failed' && this.rt.get(id) === rt && rt.terminal === run.terminal) this.markStopped(id);
       await this.finishRelay(id, run, false);
       if (kind === 'unavailable') void this.pollMachines();
-      if (outcome.delivery === 'failed' && this.rt.get(id) === rt && rt.terminal === run.terminal) this.markStopped(id);
       return;
     }
     // 等这次执行真正结束（没有超时；断线不算结束，见 checkOcc）

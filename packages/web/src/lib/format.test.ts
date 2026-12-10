@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractLoginFragmentToken,
+  formatAgentLabel,
   formatTurnPhase,
   formatTurnResultBadge,
+  getPermissionOptionsForAgent,
   getQueuedReason,
   isRecentTimestamp,
+  normalizePermissionModeForAgent,
   parseApprovalReplyId,
   shouldSubmitOnEnter,
   validateBotId,
@@ -89,5 +92,25 @@ describe('format & validation helpers', () => {
     expect(parseApprovalReplyId('approval:a_123')).toBe('a_123');
     expect(parseApprovalReplyId('m_need1')).toBeNull();
     expect(parseApprovalReplyId(undefined)).toBeNull();
+  });
+
+  it('P2b: restricts Codex permission modes to default/bypass and resets acceptEdits to default', () => {
+    expect(getPermissionOptionsForAgent('claude').map((o) => o.value)).toEqual([
+      'default',
+      'acceptEdits',
+      'bypass',
+    ]);
+    expect(getPermissionOptionsForAgent('codex').map((o) => o.value)).toEqual([
+      'default',
+      'bypass',
+    ]);
+
+    expect(normalizePermissionModeForAgent('codex', 'acceptEdits')).toBe('default');
+    expect(normalizePermissionModeForAgent('codex', 'default')).toBe('default');
+    expect(normalizePermissionModeForAgent('codex', 'bypass')).toBe('bypass');
+    expect(normalizePermissionModeForAgent('claude', 'acceptEdits')).toBe('acceptEdits');
+
+    expect(formatAgentLabel('claude')).toBe('Claude');
+    expect(formatAgentLabel('codex')).toBe('Codex');
   });
 });

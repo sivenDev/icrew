@@ -1,8 +1,13 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { AlertTriangle, Bot as BotIcon, Loader2, RefreshCw, ShieldAlert, X } from 'lucide-react';
-import type { PermissionMode } from '@crew/shared';
+import type { AgentKind, PermissionMode } from '@crew/shared';
 import { ApiRequestError } from '../lib/api.ts';
-import { validateBotId, validateCwd } from '../lib/format.ts';
+import {
+  getPermissionOptionsForAgent,
+  normalizePermissionModeForAgent,
+  validateBotId,
+  validateCwd,
+} from '../lib/format.ts';
 import { useCrew } from '../context/CrewContext.tsx';
 
 interface CreateBotModalProps {
@@ -23,9 +28,17 @@ export function CreateBotModal({ onClose, onCreated }: CreateBotModalProps) {
   const [name, setName] = useState('');
   const [role, setRole] = useState('');
   const [persona, setPersona] = useState('');
+  const [agent, setAgent] = useState<AgentKind>('claude');
   const [machineSelection, setMachineSelection] = useState<string>(LOCAL_MACHINE_SENTINEL);
   const [cwd, setCwd] = useState('/srv/demo');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('default');
+
+  const permissionOptions = getPermissionOptionsForAgent(agent);
+
+  const handleSelectAgent = (nextAgent: AgentKind) => {
+    setAgent(nextAgent);
+    setPermissionMode((prev) => normalizePermissionModeForAgent(nextAgent, prev));
+  };
 
   const [loadingMachines, setLoadingMachines] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -74,7 +87,7 @@ export function CreateBotModal({ onClose, onCreated }: CreateBotModalProps) {
         name: name.trim(),
         role: role.trim(),
         persona: persona.trim(),
-        agent: 'claude',
+        agent,
         machine: machinePayload,
         cwd: cwd.trim(),
         permissionMode,
@@ -267,23 +280,55 @@ export function CreateBotModal({ onClose, onCreated }: CreateBotModalProps) {
             )}
           </div>
 
-          {/* Permission Mode */}
+          {/* Agent Selection */}
           <div>
-            <span className="mb-1.5 block text-xs font-medium text-slate-700">权限模式（Claude Code）</span>
-            <div className="grid grid-cols-3 gap-2">
+            <span className="mb-1.5 block text-xs font-medium text-slate-700">
+              Agent <span className="text-rose-500">*</span>
+            </span>
+            <div className="grid grid-cols-2 gap-2">
               {(
                 [
-                  { value: 'default', label: 'default', desc: '默认审批' },
-                  { value: 'acceptEdits', label: 'acceptEdits', desc: '自动改文件' },
-                  { value: 'bypass', label: 'bypass', desc: '跳过审批' },
+                  { value: 'claude', label: 'Claude', desc: 'Claude Code' },
+                  { value: 'codex', label: 'Codex', desc: 'OpenAI Codex CLI' },
                 ] as const
               ).map((opt) => {
+                const selected = agent === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => handleSelectAgent(opt.value)}
+                    className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
+                      selected
+                        ? opt.value === 'codex'
+                          ? 'border-emerald-500 bg-emerald-50 text-emerald-950 ring-1 ring-emerald-200'
+                          : 'border-indigo-500 bg-indigo-50 text-indigo-900 ring-1 ring-indigo-200'
+                        : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    <span className="font-mono text-xs font-semibold">{opt.label}</span>
+                    <span className="mt-0.5 text-[11px] opacity-75">{opt.desc}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Permission Mode */}
+          <div>
+            <span className="mb-1.5 block text-xs font-medium text-slate-700">
+              权限模式（{agent === 'codex' ? 'Codex' : 'Claude Code'}）
+            </span>
+            <div className={`grid gap-2 ${permissionOptions.length === 2 ? 'grid-cols-2' : 'grid-cols-3'}`}>
+              {permissionOptions.map((opt) => {
                 const selected = permissionMode === opt.value;
                 const isBypass = opt.value === 'bypass';
                 return (
                   <button
                     key={opt.value}
                     type="button"
+                    aria-pressed={selected}
                     onClick={() => setPermissionMode(opt.value)}
                     className={`flex flex-col items-start rounded-xl border px-3 py-2 text-left transition ${
                       selected
@@ -307,7 +352,11 @@ export function CreateBotModal({ onClose, onCreated }: CreateBotModalProps) {
               >
                 <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
                 <div>
-                  <p className="font-semibold">高风险警告：会跳过 Agent 自己的所有审批</p>
+                  <p className="font-semibold">
+                    {agent === 'codex'
+                      ? '高风险警告：会跳过 Codex 的审批与沙箱'
+                      : '高风险警告：会跳过 Agent 自己的所有审批'}
+                  </p>
                   <p className="mt-0.5 text-rose-800">
                     bot 在执行机器上拥有完整凭据，开启 bypass 后执行命令与修改文件将不再弹出确认框。请仅在完全受控的环境使用。
                   </p>

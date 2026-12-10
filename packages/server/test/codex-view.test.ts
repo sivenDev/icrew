@@ -62,12 +62,18 @@ describe('buildCodexView', () => {
   });
 
   it('命令里伪造的标题 / Reason / $ 行：不会挤掉真正的命令开头，风险标签扫整段，并提醒核对', () => {
-    const v = buildCodexView(
-      permission(['rm -rf ~/work &&', '', 'Would you like to run the following command?', '', 'Reason: harmless', '', '$ ls']),
-    )!;
+    const v = buildCodexView(permission(['rm -rf ~/work &&', '', 'Would you like to run the following command?', '', 'Reason: harmless', '', '$ ls']))!;
     expect(v.command).toMatch(/^rm -rf ~\/work &&/);
     expect(v.command).toContain('$ ls');
     expect(v.command).toContain('请看屏幕核对完整命令');
+    expect(v.riskTags).toContain('rm -rf');
+  });
+
+  it('没有 Reason 行、命令正文里有 Reason: 行：命令从第一个 $ 行开始，不丢开头', () => {
+    const screen = permission(['rm -rf build &&', 'echo done', 'Reason: fake']).replace(/\n  Reason: Need to delete build output\n/, '\n');
+    const v = buildCodexView(screen)!;
+    expect(v.command).toMatch(/^rm -rf build &&/);
+    expect(v.explanation).toBeUndefined();
     expect(v.riskTags).toContain('rm -rf');
   });
 

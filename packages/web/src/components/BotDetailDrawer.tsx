@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { Check, Loader2, Settings2, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Check, Loader2, Settings2, Trash2, X } from 'lucide-react';
 import type { Bot } from '@crew/shared';
 import { ApiRequestError } from '../lib/api.ts';
 import { formatMachineName } from '../lib/format.ts';
 import { useCrew } from '../context/CrewContext.tsx';
+import { AgentBadge } from './AgentBadge.tsx';
 
 interface BotDetailDrawerProps {
   bot: Bot;
@@ -99,6 +100,12 @@ export function BotDetailDrawer({ bot, onClose, onDeleted }: BotDetailDrawerProp
               <dd className="mt-0.5 font-mono font-medium text-slate-800">{bot.id}</dd>
             </div>
             <div>
+              <dt className="text-slate-400">Agent</dt>
+              <dd className="mt-1">
+                <AgentBadge agent={bot.agent} showClaude size="sm" />
+              </dd>
+            </div>
+            <div>
               <dt className="text-slate-400">机器</dt>
               <dd className="mt-0.5 font-medium text-slate-800">
                 {formatMachineName(bot)}
@@ -107,19 +114,36 @@ export function BotDetailDrawer({ bot, onClose, onDeleted }: BotDetailDrawerProp
                 ) : null}
               </dd>
             </div>
-            <div className="col-span-2">
-              <dt className="text-slate-400">工作目录</dt>
-              <dd className="mt-0.5 break-all font-mono text-slate-800">{bot.cwd}</dd>
-            </div>
             <div>
               <dt className="text-slate-400">权限模式</dt>
               <dd className="mt-0.5 font-mono font-medium text-slate-800">{bot.permissionMode}</dd>
             </div>
-            <div>
+            <div className="col-span-2">
+              <dt className="text-slate-400">工作目录</dt>
+              <dd className="mt-0.5 break-all font-mono text-slate-800">{bot.cwd}</dd>
+            </div>
+            <div className="col-span-2">
               <dt className="text-slate-400">终端</dt>
               <dd className="mt-0.5 truncate font-mono text-slate-700">{bot.terminal ?? '无'}</dd>
             </div>
           </dl>
+
+          {!bot.relayEnabled || !bot.roomsEnabled ? (
+            <div
+              role="status"
+              className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-900"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <div className="space-y-0.5">
+                {!bot.relayEnabled ? (
+                  <p className="font-medium">重启以启用 bot 互发消息</p>
+                ) : null}
+                {!bot.roomsEnabled ? (
+                  <p className="font-medium">重启这个 bot 以启用群聊</p>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
 
           {/* Editable form */}
           <form onSubmit={(e) => void handleSave(e)} className="space-y-3.5">

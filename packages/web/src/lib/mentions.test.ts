@@ -21,6 +21,7 @@ function makeBot(id: string, name: string): Bot {
     status: { state: 'idle', machineOnline: true, queued: 0 },
     createdAt: '2026-12-10T00:00:00.000Z',
     roomsEnabled: true,
+    relayEnabled: true,
     ver: 1,
   };
 }

@@ -1,4 +1,49 @@
-import type { ApprovalKind, ApprovalState, Bot, BotState, BotStatus, TurnPhase, TurnResult } from '@crew/shared';
+import type {
+  AgentKind,
+  ApprovalKind,
+  ApprovalState,
+  Bot,
+  BotState,
+  BotStatus,
+  PermissionMode,
+  TurnPhase,
+  TurnResult,
+} from '@crew/shared';
+
+export interface AgentPermissionOption {
+  value: PermissionMode;
+  label: string;
+  desc: string;
+}
+
+const CLAUDE_PERMISSION_OPTIONS: readonly AgentPermissionOption[] = [
+  { value: 'default', label: 'default', desc: '默认审批' },
+  { value: 'acceptEdits', label: 'acceptEdits', desc: '自动改文件' },
+  { value: 'bypass', label: 'bypass', desc: '跳过审批' },
+];
+
+const CODEX_PERMISSION_OPTIONS: readonly AgentPermissionOption[] = [
+  { value: 'default', label: 'default', desc: '沙箱可写，越界审批' },
+  { value: 'bypass', label: 'bypass', desc: '跳过审批与沙箱' },
+];
+
+export function getPermissionOptionsForAgent(agent: AgentKind): readonly AgentPermissionOption[] {
+  return agent === 'codex' ? CODEX_PERMISSION_OPTIONS : CLAUDE_PERMISSION_OPTIONS;
+}
+
+export function normalizePermissionModeForAgent(
+  agent: AgentKind,
+  current: PermissionMode,
+): PermissionMode {
+  if (agent === 'codex' && current === 'acceptEdits') {
+    return 'default';
+  }
+  return current;
+}
+
+export function formatAgentLabel(agent: AgentKind): string {
+  return agent === 'codex' ? 'Codex' : 'Claude';
+}
 
 export const BOT_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,26}$/;
 

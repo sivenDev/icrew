@@ -147,7 +147,7 @@ try {
 
   await crew.sendUserMessage(
     room.id,
-    '冒烟测试：@test-local 用 crew need 在群里发一张决策卡片，问题「选哪个」，选项「甲」和「乙」，发完就结束，不要做其他事。',
+    '冒烟测试：@test-local 用 crew need 在群里发一张决策卡片，问题「选哪个」，选项「甲」和「乙」，发完就结束本次处理。等用户回答后再轮到你时，用 crew say 在群里说一句「选了 <用户的选择>」。',
     'smoke-room-2',
   );
   await until('决策卡片', () => roomMsgs().some((m) => m.type === 'need'), 300_000);

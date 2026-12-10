@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, MessageSquare, ShieldAlert } from 'lucide-react';
 import { CrewProvider, useCrew } from './context/CrewContext.tsx';
+import type { JumpTarget } from './lib/jump.ts';
 import { selectPendingApprovalCount, selectSortedChats } from './lib/store.ts';
 import { ApprovalInbox } from './components/ApprovalInbox.tsx';
 import { ChatView } from './components/ChatView.tsx';
@@ -8,6 +9,7 @@ import { CreateBotModal } from './components/CreateBotModal.tsx';
 import { CreateRoomModal } from './components/CreateRoomModal.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { ScreenDrawer } from './components/ScreenDrawer.tsx';
+import { SearchModal } from './components/SearchModal.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
 
 type ActiveView =
@@ -20,25 +22,58 @@ function WorkspaceShell() {
   const [view, setView] = useState<ActiveView>({ kind: 'empty' });
   const [showCreateBot, setShowCreateBot] = useState(false);
   const [showCreateRoom, setShowCreateRoom] = useState(false);
+  const [showSearch, setShowSearch] = useState(false);
   const [screenBotId, setScreenBotId] = useState<string | null>(null);
+  const [jumpTarget, setJumpTarget] = useState<JumpTarget | null>(null);
+  const jumpSeqRef = useRef(0);
 
   const selectChat = useCallback(
     (chatId: string) => {
+      setJumpTarget(null);
       setView({ kind: 'chat', chatId });
       setActiveChatId(chatId);
     },
     [setActiveChatId],
   );
 
+  const handleJumpToMessage = useCallback(
+    (hit: { chatId: string; messageId: string; seq: number }) => {
+      const jumpId = ++jumpSeqRef.current;
+      setJumpTarget({ jumpId, ...hit });
+      setView({ kind: 'chat', chatId: hit.chatId });
+      setActiveChatId(hit.chatId);
+    },
+    [setActiveChatId],
+  );
+
+  const handleJumpComplete = useCallback((jumpId: number) => {
+    setJumpTarget((cur) => (cur && cur.jumpId === jumpId ? null : cur));
+  }, []);
+
   const selectApprovals = useCallback(() => {
+    setJumpTarget(null);
     setView({ kind: 'approvals' });
     setActiveChatId(null);
   }, [setActiveChatId]);
 
   const selectEmpty = useCallback(() => {
+    setJumpTarget(null);
     setView({ kind: 'empty' });
     setActiveChatId(null);
   }, [setActiveChatId]);
+
+  // Global ⌘K / Ctrl+K shortcut to open search modal
+  useEffect(() => {
+    if (authStatus !== 'authenticated') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowSearch((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [authStatus]);
 
   // Reset view if selected chat was removed
   useEffect(() => {
@@ -86,6 +121,7 @@ function WorkspaceShell() {
           onSelectApprovals={selectApprovals}
           onOpenCreateBot={() => setShowCreateBot(true)}
           onOpenCreateRoom={() => setShowCreateRoom(true)}
+          onOpenSearch={() => setShowSearch(true)}
         />
       </div>
 
@@ -99,6 +135,8 @@ function WorkspaceShell() {
           <ChatView
             key={view.chatId}
             chatId={view.chatId}
+            jumpTarget={jumpTarget && jumpTarget.chatId === view.chatId ? jumpTarget : null}
+            onJumpComplete={handleJumpComplete}
             onBack={selectEmpty}
             onOpenScreen={(botId) => setScreenBotId(botId)}
             onOpenApprovals={selectApprovals}
@@ -152,6 +190,14 @@ function WorkspaceShell() {
             setShowCreateRoom(false);
             selectChat(roomId);
           }}
+        />
+      ) : null}
+
+      {showSearch ? (
+        <SearchModal
+          onClose={() => setShowSearch(false)}
+          onSelectChat={selectChat}
+          onJumpToMessage={handleJumpToMessage}
         />
       ) : null}
 

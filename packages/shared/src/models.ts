@@ -188,7 +188,7 @@ export const Message = z.object({
   botMsgId: BotMsgId.optional(),
   /** bot 侧写入时间，仅供参考；排序和显示用 ts（Server 收到的时间） */
   botTs: z.string().optional(),
-  /** 只用于 user → bot */
+  /** 需要投递进终端的消息才有：用户发给 bot 的消息、bot→bot 消息（relay）；普通 bot 消息没有 */
   delivery: Delivery.optional(),
   /** failed / unknown 的原因 */
   deliveryNote: z.string().optional(),

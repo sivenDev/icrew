@@ -11,7 +11,13 @@ import {
   selectSortedChats,
 } from './store.ts';
 
-function makeBot(id: string, ver: number, state: Bot['status']['state'] = 'idle', roomsEnabled = true): Bot {
+function makeBot(
+  id: string,
+  ver: number,
+  state: Bot['status']['state'] = 'idle',
+  roomsEnabled = true,
+  relayEnabled = true,
+): Bot {
   return {
     id,
     name: id.toUpperCase(),
@@ -25,6 +31,7 @@ function makeBot(id: string, ver: number, state: Bot['status']['state'] = 'idle'
     status: { state, machineOnline: true, queued: 0 },
     createdAt: '2026-12-10T00:00:00.000Z',
     roomsEnabled,
+    relayEnabled,
     ver,
   };
 }

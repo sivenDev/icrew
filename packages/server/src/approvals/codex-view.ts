@@ -61,7 +61,10 @@ export function buildCodexView(screen: string): ApprovalView | null {
     const view: ApprovalView = { kind: 'permission', title: '运行命令', body: [], riskTags: [], options, signature: '' };
     const env = region.map((l) => /^\s*Environment:\s*(.+)$/u.exec(l)?.[1]).find((x) => x !== undefined);
     if (env) view.source = `环境：${env.trim()}`;
-    const reasonIdx = region.findIndex((l) => /^\s*Reason:/u.test(l));
+    // Reason 只认第一个 `$ ` 行之前的（Codex 有时不打印 Reason；命令正文里的 `Reason:` 行不算）
+    const firstCmd = region.findIndex((l) => /^\s*\$\s/u.test(l));
+    const firstReason = region.findIndex((l) => /^\s*Reason:/u.test(l));
+    const reasonIdx = firstReason >= 0 && (firstCmd < 0 || firstReason < firstCmd) ? firstReason : -1;
     const cmdIdx = region.findIndex((l, i) => i > reasonIdx && /^\s*\$\s/u.test(l));
     if (reasonIdx >= 0) {
       const stop = cmdIdx >= 0 ? cmdIdx : region.length;
@@ -77,7 +80,9 @@ export function buildCodexView(screen: string): ApprovalView | null {
     // 标题或 `$ ` 行不在屏幕上：命令块看不全
     if (titleAbs < 0 || cmdIdx < 0) view.command = `${view.command ?? ''}${view.command ? '\n' : ''}（屏幕上不完整，请看屏幕）`;
     // 区域里还有别的标题、`Reason:` 或 `$ ` 开头的行：可能是伪造的，提醒核对
-    const extra = region.filter((l, i) => PERMISSION_TITLE.test(l.trim()) || (i !== reasonIdx && /^\s*Reason:/u.test(l)) || (i !== cmdIdx && /^\s*\$\s/u.test(l)));
+    const extra = region.filter(
+      (l, i) => PERMISSION_TITLE.test(l.trim()) || (i !== reasonIdx && /^\s*Reason:/u.test(l)) || (i !== cmdIdx && /^\s*\$\s/u.test(l)),
+    );
     if (extra.length > 0) view.command = `${view.command ?? ''}\n（屏幕上有多段像审批提示的内容，请看屏幕核对完整命令）`;
     // 风险标签扫整段（标题到选项之间的全部文字）
     view.riskTags = riskTags(region.join('\n'));

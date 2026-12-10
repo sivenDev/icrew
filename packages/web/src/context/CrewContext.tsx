@@ -22,6 +22,7 @@ import type {
 } from '@crew/shared';
 import { ApiRequestError, api, setUnauthorizedHandler } from '../lib/api.ts';
 import { extractLoginFragmentToken } from '../lib/format.ts';
+import { loadPagesForJump, type JumpLoadOutcome } from '../lib/jump.ts';
 import { CrewSseClient, type ConnectionStatus } from '../lib/sse.ts';
 import {
   applyMessagesPage,
@@ -33,6 +34,7 @@ import {
   mergeEntityByVer,
   replaceApprovalsSnapshot,
   upsertMessageInWindow,
+  type ChatMessagesState,
   type CrewStoreState,
 } from '../lib/store.ts';
 
@@ -60,6 +62,13 @@ interface CrewContextValue {
   recheckAuth: () => Promise<void>;
   loadChatInitial: (chatId: string) => Promise<void>;
   loadChatOlder: (chatId: string) => Promise<void>;
+  loadChatForJump: (opts: {
+    chatId: string;
+    messageId: string;
+    seq: number;
+    isCancelled: () => boolean;
+    signal?: AbortSignal;
+  }) => Promise<JumpLoadOutcome>;
   sendMessage: (chatId: string, text: string) => Promise<void>;
   retryNetworkSend: (chatId: string, clientId: string) => Promise<void>;
   dismissNetworkSend: (chatId: string, clientId: string) => void;
@@ -102,7 +111,7 @@ export function CrewProvider({ children }: { children: ReactNode }) {
   pendingSendsRef.current = pendingSendsByChat;
 
   const sseRef = useRef<CrewSseClient | null>(null);
-  const loadingInitialRef = useRef<Set<string>>(new Set());
+  const inFlightInitialRef = useRef<Map<string, Promise<ChatMessagesState | undefined>>>(new Map());
   const loadingOlderRef = useRef<Set<string>>(new Set());
   const lastReadSentRef = useRef<Record<string, number>>({});
 
@@ -247,10 +256,14 @@ export function CrewProvider({ children }: { children: ReactNode }) {
 
   const loadChatInitial = useCallback(async (chatId: string) => {
     if (storeRef.current.messagesByChat[chatId]?.loaded) return;
-    if (loadingInitialRef.current.has(chatId)) return;
-    loadingInitialRef.current.add(chatId);
-    try {
+    if (inFlightInitialRef.current.has(chatId)) {
+      await inFlightInitialRef.current.get(chatId);
+      return;
+    }
+
+    const task = (async (): Promise<ChatMessagesState | undefined> => {
       const page = await api.getChatMessages(chatId, { limit: 50 });
+      let latest = applyMessagesPage(storeRef.current.messagesByChat[chatId], page, 'initial');
       setStore((prev) => ({
         ...prev,
         messagesByChat: {
@@ -262,6 +275,7 @@ export function CrewProvider({ children }: { children: ReactNode }) {
       // and before `loaded` flipped to true
       try {
         const sync = await api.syncChatMessages(chatId, page.rev);
+        latest = applyMessagesSync(latest, sync);
         setStore((prev) => {
           const current = prev.messagesByChat[chatId];
           if (!current || !current.loaded) return prev;
@@ -277,15 +291,23 @@ export function CrewProvider({ children }: { children: ReactNode }) {
         if (err instanceof ApiRequestError && err.status === 401) throw err;
         // Non-fatal: page is already rendered and SSE / next reconnect sync will converge
       }
+      return latest;
+    })();
+
+    inFlightInitialRef.current.set(chatId, task);
+    try {
+      await task;
     } finally {
-      loadingInitialRef.current.delete(chatId);
+      if (inFlightInitialRef.current.get(chatId) === task) {
+        inFlightInitialRef.current.delete(chatId);
+      }
     }
   }, []);
 
   const loadChatOlder = useCallback(async (chatId: string) => {
     const current = storeRef.current.messagesByChat[chatId];
     if (!current || !current.hasMore || current.minLoadedSeq === null) return;
-    if (loadingOlderRef.current.has(chatId)) return;
+    if (loadingOlderRef.current.has(chatId) || inFlightInitialRef.current.has(chatId)) return;
     loadingOlderRef.current.add(chatId);
     try {
       const page = await api.getChatMessages(chatId, {
@@ -303,6 +325,92 @@ export function CrewProvider({ children }: { children: ReactNode }) {
       loadingOlderRef.current.delete(chatId);
     }
   }, []);
+
+  const loadChatForJump = useCallback(
+    async (opts: {
+      chatId: string;
+      messageId: string;
+      seq: number;
+      isCancelled: () => boolean;
+      signal?: AbortSignal;
+    }): Promise<JumpLoadOutcome> => {
+      const { chatId, messageId, seq, isCancelled, signal } = opts;
+
+      // Wait for any in-flight initial load of this chat so we never race concurrently with loadChatInitial
+      let awaitedState: ChatMessagesState | undefined;
+      const inFlight = inFlightInitialRef.current.get(chatId);
+      if (inFlight) {
+        try {
+          awaitedState = await inFlight;
+        } catch {
+          // Ignore error from previous load; proceed to check state / retry below
+        }
+      }
+      if (isCancelled() || signal?.aborted) {
+        return { status: 'cancelled' };
+      }
+
+      let outcome: JumpLoadOutcome = { status: 'cancelled' };
+      let latestState: ChatMessagesState | undefined =
+        storeRef.current.messagesByChat[chatId]?.loaded
+          ? storeRef.current.messagesByChat[chatId]
+          : awaitedState;
+
+      const task = (async (): Promise<ChatMessagesState | undefined> => {
+        const chat = storeRef.current.chats[chatId];
+        outcome = await loadPagesForJump({
+          chatId,
+          messageId,
+          seq,
+          chatLastSeq: chat?.lastSeq,
+          getCurrentState: () => {
+            const cur = storeRef.current.messagesByChat[chatId];
+            return cur?.loaded ? cur : latestState;
+          },
+          isCancelled,
+          signal,
+          fetchPage: (pageOpts, sig) => api.getChatMessages(chatId, pageOpts, sig),
+          syncAfter: (afterRev, sig) => api.syncChatMessages(chatId, afterRev, sig),
+          applyPage: (page, mode) => {
+            latestState = applyMessagesPage(latestState, page, mode);
+            setStore((prev) => ({
+              ...prev,
+              messagesByChat: {
+                ...prev.messagesByChat,
+                [chatId]: applyMessagesPage(prev.messagesByChat[chatId], page, mode),
+              },
+            }));
+          },
+          applySync: (sync) => {
+            latestState = applyMessagesSync(latestState, sync);
+            setStore((prev) => {
+              const cur = prev.messagesByChat[chatId];
+              if (!cur || !cur.loaded) return prev;
+              return {
+                ...prev,
+                messagesByChat: {
+                  ...prev.messagesByChat,
+                  [chatId]: applyMessagesSync(cur, sync),
+                },
+              };
+            });
+          },
+        });
+        return latestState;
+      })();
+
+      inFlightInitialRef.current.set(chatId, task);
+      try {
+        await task;
+      } finally {
+        if (inFlightInitialRef.current.get(chatId) === task) {
+          inFlightInitialRef.current.delete(chatId);
+        }
+      }
+      return outcome;
+    },
+    [],
+  );
 
   const dispatchSend = useCallback(async (chatId: string, text: string, clientId: string) => {
     try {
@@ -627,6 +735,7 @@ export function CrewProvider({ children }: { children: ReactNode }) {
       recheckAuth: checkAuthAndBootstrap,
       loadChatInitial,
       loadChatOlder,
+      loadChatForJump,
       sendMessage,
       retryNetworkSend,
       dismissNetworkSend,
@@ -661,6 +770,7 @@ export function CrewProvider({ children }: { children: ReactNode }) {
       checkAuthAndBootstrap,
       loadChatInitial,
       loadChatOlder,
+      loadChatForJump,
       sendMessage,
       retryNetworkSend,
       dismissNetworkSend,

@@ -15,6 +15,7 @@ import {
   type ResolveApprovalRequest,
   type RoomChat,
   type ScreenResponse,
+  type SearchResponse,
   type SendMessageRequest,
   type SyncResponse,
   type UpdateBotRequest,
@@ -230,5 +231,10 @@ export const api = {
 
   resolveApproval(id: string, req: ResolveApprovalRequest): Promise<Approval> {
     return request<Approval>(API.approval(id), { method: 'POST', body: req });
+  },
+
+  search(q: string, limit = 20, signal?: AbortSignal): Promise<SearchResponse> {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    return request<SearchResponse>(`${API.search}?${params.toString()}`, { signal });
   },
 };

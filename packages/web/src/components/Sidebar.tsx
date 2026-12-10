@@ -1,6 +1,7 @@
 import {
   LogOut,
   Plus,
+  Search,
   ShieldAlert,
   Terminal,
   Users,
@@ -18,6 +19,7 @@ import {
   selectSortedChats,
 } from '../lib/store.ts';
 import { useCrew } from '../context/CrewContext.tsx';
+import { AgentBadge } from './AgentBadge.tsx';
 import { StatusDot } from './StatusDot.tsx';
 
 interface SidebarProps {
@@ -26,6 +28,7 @@ interface SidebarProps {
   onSelectApprovals: () => void;
   onOpenCreateBot: () => void;
   onOpenCreateRoom: () => void;
+  onOpenSearch: () => void;
 }
 
 export function Sidebar({
@@ -34,6 +37,7 @@ export function Sidebar({
   onSelectApprovals,
   onOpenCreateBot,
   onOpenCreateRoom,
+  onOpenSearch,
 }: SidebarProps) {
   const { store, connectionStatus, logout } = useCrew();
   const chats = selectSortedChats(store);
@@ -103,8 +107,23 @@ export function Sidebar({
         </div>
       </header>
 
-      {/* Approval Inbox entry at top */}
-      <div className="shrink-0 border-b border-slate-200 p-2.5">
+      {/* Search trigger & Approval Inbox entry at top */}
+      <div className="shrink-0 space-y-2 border-b border-slate-200 p-2.5">
+        <button
+          type="button"
+          onClick={onOpenSearch}
+          aria-label="搜索会话和消息"
+          className="flex w-full items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs text-slate-500 transition hover:border-slate-300 hover:bg-slate-100 hover:text-slate-700"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span className="truncate">搜索会话或消息…</span>
+          </span>
+          <kbd className="hidden shrink-0 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-400 sm:inline-block">
+            ⌘K
+          </kbd>
+        </button>
+
         <button
           type="button"
           onClick={onSelectApprovals}
@@ -286,6 +305,7 @@ export function Sidebar({
                           <span className="truncate text-sm font-semibold text-slate-900">
                             {bot?.name ?? chat.title}
                           </span>
+                          {bot ? <AgentBadge agent={bot.agent} /> : null}
                           {isOffline ? (
                             <span
                               title="机器已断线"

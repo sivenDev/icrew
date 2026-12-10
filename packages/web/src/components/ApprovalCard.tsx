@@ -24,6 +24,7 @@ import {
   isActiveApproval,
 } from '../lib/format.ts';
 import { useCrew } from '../context/CrewContext.tsx';
+import { AgentBadge } from './AgentBadge.tsx';
 
 interface ApprovalCardProps {
   approval: Approval;
@@ -110,14 +111,18 @@ export function ApprovalCard({
             <button
               type="button"
               onClick={() => onJumpToChat?.(approval.chatId)}
-              className="truncate rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-200"
+              className="inline-flex items-center gap-1.5 truncate rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-200"
             >
-              {bot?.name ?? approval.botId}
-              {targetChat?.kind === 'room' ? ` · 群「${targetChat.title}」` : ''}
+              <span>
+                {bot?.name ?? approval.botId}
+                {targetChat?.kind === 'room' ? ` · 群「${targetChat.title}」` : ''}
+              </span>
+              {bot ? <AgentBadge agent={bot.agent} /> : null}
             </button>
           ) : showBotName ? (
-            <span className="truncate rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold text-white">
-              {bot?.name ?? approval.botId}
+            <span className="inline-flex items-center gap-1.5 truncate rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold text-white">
+              <span>{bot?.name ?? approval.botId}</span>
+              {bot ? <AgentBadge agent={bot.agent} /> : null}
             </span>
           ) : null}
           {approval.source ? (

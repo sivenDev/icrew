@@ -33,7 +33,16 @@ async function setup(opts: { home?: string; hc?: FakeHerdr; timings?: Record<str
     cliScript: '#!/bin/sh\n',
     emit: (e) => events.push(e),
     fakeControl: (t, c) => hc.control(t, c),
-    timings: { handshakeMs: 3000, probeMs: 20, machinePollMs: 30, sweepMs: 60_000, workingPullMs: 50, pullSoftDeadlineMs: 2000, relayRetryMs: 50, ...opts.timings },
+    timings: {
+      handshakeMs: 3000,
+      probeMs: 20,
+      machinePollMs: 30,
+      sweepMs: 60_000,
+      workingPullMs: 50,
+      pullSoftDeadlineMs: 2000,
+      relayRetryMs: 50,
+      ...opts.timings,
+    },
   });
   hc.onNotify = (botId, token) => crew.checkBotToken(botId, token) && crew.notify(botId);
   await crew.start();
