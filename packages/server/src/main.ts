@@ -221,6 +221,16 @@ async function serveCmd(fake: boolean): Promise<void> {
       cwd: '/srv/demo',
       permissionMode: 'acceptEdits',
     });
+    await crew.createBot({
+      id: 'coder',
+      name: 'Coder',
+      role: 'Codex 写代码',
+      persona: '',
+      agent: 'codex',
+      machine: null,
+      cwd: '/srv/demo',
+      permissionMode: 'default',
+    });
   }
 
   // 演示群：等两个预置 bot 握手完成（新版 brief）再建，不阻塞启动

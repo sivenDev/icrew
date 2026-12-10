@@ -1,6 +1,6 @@
 // 用户 API 的请求/响应、错误码、SSE 事件（docs/design.md 8.2、8.3、8.4）。
 import { z } from 'zod';
-import { Approval, Bot, BotId, Chat, ChatId, Machine, Message, PermissionMode, AgentKind, ROOM_MAX_MEMBERS } from './models.ts';
+import { Approval, Bot, BotId, Chat, ChatId, FromKind, Machine, Message, PermissionMode, AgentKind, ROOM_MAX_MEMBERS } from './models.ts';
 
 export const ErrorCode = z.enum([
   'UNAUTHORIZED',
@@ -44,16 +44,21 @@ export const MeResponse = z.object({ ok: z.literal(true) });
 export type MeResponse = z.infer<typeof MeResponse>;
 
 // ---- Bot ----
-export const CreateBotRequest = z.object({
-  id: BotId,
-  name: z.string().min(1).max(64),
-  role: z.string().max(200).default(''),
-  persona: z.string().max(4000).default(''),
-  agent: AgentKind.default('claude'),
-  machine: z.string().nullable(),
-  cwd: z.string().startsWith('/', 'cwd 必须是绝对路径'),
-  permissionMode: PermissionMode.default('default'),
-});
+export const CreateBotRequest = z
+  .object({
+    id: BotId,
+    name: z.string().min(1).max(64),
+    role: z.string().max(200).default(''),
+    persona: z.string().max(4000).default(''),
+    agent: AgentKind.default('claude'),
+    machine: z.string().nullable(),
+    cwd: z.string().startsWith('/', 'cwd 必须是绝对路径'),
+    permissionMode: PermissionMode.default('default'),
+  })
+  .refine((r): boolean => !(r.agent === 'codex' && r.permissionMode === 'acceptEdits'), {
+    message: 'Codex 只支持 default 和 bypass 两种权限模式',
+    path: ['permissionMode'],
+  });
 export type CreateBotRequest = z.input<typeof CreateBotRequest>;
 
 export const UpdateBotRequest = z.object({
@@ -73,6 +78,24 @@ export const MessagesPageQuery = z.object({
 });
 export const MessagesPage = z.object({ messages: z.array(Message), hasMore: z.boolean(), rev: z.number().int().nonnegative() });
 export type MessagesPage = z.infer<typeof MessagesPage>;
+
+// ---- 搜索（docs/design.md 11.6） ----
+export const SearchQuery = z.object({
+  q: z.string().trim().min(1, '搜索词不能为空').max(100),
+  limit: z.coerce.number().int().min(1).max(50).default(20),
+});
+export const SearchHit = z.object({
+  chatId: ChatId,
+  messageId: z.string(),
+  seq: z.number().int().positive(),
+  ts: z.string(),
+  from: z.object({ kind: FromKind, id: z.string().optional() }),
+  /** 命中处前后约 60 个字符，换行折成空格 */
+  snippet: z.string(),
+});
+export type SearchHit = z.infer<typeof SearchHit>;
+export const SearchResponse = z.object({ chats: z.array(Chat), messages: z.array(SearchHit) });
+export type SearchResponse = z.infer<typeof SearchResponse>;
 
 export const SyncQuery = z.object({ afterRev: z.coerce.number().int().nonnegative() });
 export const SyncResponse = z.object({ messages: z.array(Message), rev: z.number().int().nonnegative() });
@@ -172,4 +195,5 @@ export const API = {
   approvals: '/api/approvals',
   approval: (id: string) => `/api/approvals/${id}`,
   events: '/api/events',
+  search: '/api/search',
 } as const;

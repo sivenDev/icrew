@@ -1,12 +1,19 @@
 // 审批卡片（docs/design.md 4.5）：建卡、作废、防按错地回填按键。待处理的卡片只在内存，重启后由对账重建。
-import type { Approval, ApprovalKind, ApprovalOption } from '@crew/shared';
+import type { AgentKind, Approval, ApprovalKind, ApprovalOption } from '@crew/shared';
 import type { Paths } from '../config.ts';
 import { buildApprovalView, unknownView, type ApprovalView } from '../approvals/approval-view.ts';
+import { buildCodexView } from '../approvals/codex-view.ts';
 import { HcError, type HerdrClient } from '../herdr/types.ts';
 import { appendJsonlSynced, KeyedMutex, newId, nowIso, type VerClock } from '../util.ts';
 
+/** 建卡和按键前的复核必须用同一个解析器（docs/design.md 11.3） */
+function parseScreen(agent: AgentKind, screen: string): ApprovalView | null {
+  return agent === 'codex' ? buildCodexView(screen) : buildApprovalView(screen);
+}
+
 interface Entry {
   approval: Approval;
+  agent: AgentKind;
   terminal: string;
   /** 建卡时的 status_ms；启动探测（status 为 null 的光标菜单）时为 null */
   statusMs: number | null;
@@ -21,6 +28,7 @@ export type ResolveOutcome =
 
 export interface BlockedContext {
   botId: string;
+  agent: AgentKind;
   chatId: string;
   terminal: string;
   machineLabel: string;
@@ -94,7 +102,10 @@ export class Approvals {
     if (ctx.kind === 'auth') {
       view = {
         kind: 'unknown',
-        title: `需要在 ${ctx.machineLabel} 上登录 Claude Code（在那台机器的终端里运行 /login），登录后 bot 会继续`,
+        title:
+          ctx.agent === 'codex'
+            ? `需要在 ${ctx.machineLabel} 上登录 Codex（在那台机器的终端里运行 codex login），登录后重启这个 bot`
+            : `需要在 ${ctx.machineLabel} 上登录 Claude Code（在那台机器的终端里运行 /login），登录后 bot 会继续`,
         body: [],
         riskTags: [],
         options: [],
@@ -102,7 +113,7 @@ export class Approvals {
       };
       kind = 'auth';
     } else {
-      const parsed = buildApprovalView(text);
+      const parsed = parseScreen(ctx.agent, text);
       if (!parsed && ctx.statusMs === null) return null; // 探测时屏幕上没有菜单
       view = parsed ?? unknownView(text);
       kind = view.kind;
@@ -139,6 +150,7 @@ export class Approvals {
     };
     const entry: Entry = {
       approval,
+      agent: ctx.agent,
       terminal: ctx.terminal,
       statusMs: ctx.statusMs,
       turn: ctx.turn,
@@ -149,6 +161,14 @@ export class Approvals {
     this.emit(approval);
     await this.audit('created', approval);
     return approval;
+  }
+
+  /**
+   * blocked 期间收到 turn 事件：Codex 进入 blocked 时 turn +1，而且 turn 事件可能比 status 晚到（docs/design.md 11.1）。
+   * 同一个提示框还在，卡片记的 turn 跟上，否则按键前的复核会误判成「提示框变了」。
+   */
+  onBlockedTurn(terminal: string, turn: number): void {
+    for (const e of this.entries.values()) if (e.terminal === terminal && e.approval.state === 'pending' && e.turn < turn) e.turn = turn;
   }
 
   /** 终端离开 blocked（或探测菜单消失）：只作废 pending 的卡片，resolving 的交给 resolve 自己收尾。 */
@@ -181,7 +201,7 @@ export class Approvals {
           : t.state === 'live' && t.status?.state === 'blocked' && t.statusMs === e.statusMs && t.turn === e.turn;
       if (same) {
         const screen = (await this.hc.read(e.terminal)).text;
-        const now = buildApprovalView(screen) ?? (e.approval.kind === 'unknown' ? unknownView(screen) : null);
+        const now = parseScreen(e.agent, screen) ?? (e.approval.kind === 'unknown' ? unknownView(screen) : null);
         same = !!now && now.signature === e.signature;
       }
     } catch (err) {

@@ -15,7 +15,7 @@ export const BotMsgId = z.string().regex(/^[0-9]{8}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]
 export const Trust = z.enum(['user', 'bot', 'system']);
 export type Trust = z.infer<typeof Trust>;
 
-export const AgentKind = z.enum(['claude']);
+export const AgentKind = z.enum(['claude', 'codex']);
 export type AgentKind = z.infer<typeof AgentKind>;
 
 export const PermissionMode = z.enum(['default', 'acceptEdits', 'bypass']);
@@ -55,6 +55,8 @@ export const Bot = z.object({
   createdAt: z.string(),
   /** 已用新版 brief 启动过，可以加入群（docs/design.md 10.10）；false 时界面提示「重启这个 bot 以启用群聊」 */
   roomsEnabled: z.boolean(),
+  /** 能收发 bot→bot 消息（docs/design.md 11.2）；false 时提示「重启以启用 bot 互发消息」 */
+  relayEnabled: z.boolean(),
   ver: z.number(),
 });
 export type Bot = z.infer<typeof Bot>;
@@ -196,6 +198,8 @@ export const Message = z.object({
   replyTo: z.string().optional(),
   /** 审批附言：只发给这个 bot（刷新后审批可能已不在内存，前端据此显示「对 X 的审批说明」） */
   noteTo: BotId.optional(),
+  /** bot→bot 消息（crew message，docs/design.md 11.4）：在目标的 DM 里，from 是发送者；有 delivery，没有「重试」 */
+  relay: z.object({ from: BotId, hop: z.number().int().min(1).max(2) }).optional(),
   /** type = need */
   need: NeedCard.optional(),
   /** bot 发往已退出/已删除的群的消息转进它的 DM 时，记原群 id */

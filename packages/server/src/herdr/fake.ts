@@ -42,6 +42,25 @@ ${'─'.repeat(100)}
  Esc to cancel · Tab to amend
 `;
 
+/** Codex 的权限框（实测格式，docs/design.md 11.1） */
+const CODEX_PERMISSION_SCREEN = `
+• Running rm -rf dist
+
+  Would you like to run the following command?
+
+  Environment: local
+
+  Reason: Need to clean the build output before rebuilding
+
+  $ rm -rf dist && pnpm build
+
+› 1. Yes, proceed (y)
+  2. Yes, and don't ask again for commands that start with \`rm -rf dist\` (p)
+  3. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel
+`;
+
 const QUESTION_SCREEN = `
 ${'─'.repeat(100)}
  ☐ 方案
@@ -116,6 +135,8 @@ export function add(a: number, b: number) {
 
 interface FakeTerm {
   address: string;
+  /** 按 argv[0] 区分：codex 进入 blocked 时 turn +1（docs/design.md 11.1） */
+  agent: 'claude' | 'codex';
   machine: string | null;
   name: string;
   labels: Record<string, string>;
@@ -143,7 +164,16 @@ export type FakeTurnAction =
   /** 进入权限审批，停住（测试里再 keys / unblock） */
   | { block: true }
   /** 写一条带指定 turn 头的消息（模拟旧回合的迟到消息） */
-  | { raw: string };
+  | { raw: string }
+  /** crew message：发给另一个 bot（有转发标记时带 relay 头） */
+  | { message: { to: string; text: string } };
+
+export interface FakeRelayContext {
+  bot: string;
+  from: string;
+  hop: number;
+  prompt: string;
+}
 
 export interface FakeTurnContext {
   bot: string;
@@ -173,6 +203,8 @@ export class FakeHerdr implements HerdrClient {
   onNotify: (botId: string, token: string) => void = () => {};
   /** 测试注入：群回合里做什么。返回 null 用默认行为 */
   onTurn: (ctx: FakeTurnContext) => FakeTurnAction[] | null = () => null;
+  /** 测试注入：收到 <crew-relay> 时做什么。返回 null 用默认行为（在自己的 DM 里说一句；hop 1 时回复对方一次） */
+  onRelay: (ctx: FakeRelayContext) => FakeTurnAction[] | null = () => null;
   /** 测试注入：send 之前抛这个错（返回 null 照常发） */
   sendFault: (terminal: string, text: string) => HcError | null = () => null;
   /** 测试：回合结束不发 turn 事件（丢事件） */
@@ -223,6 +255,7 @@ export class FakeHerdr implements HerdrClient {
     const address = o.on ? `${o.on}/${id}` : id;
     const t: FakeTerm = {
       address,
+      agent: o.argv[0] === 'codex' ? 'codex' : 'claude',
       machine: o.on,
       name: o.name,
       labels: { ...o.labels },
@@ -264,9 +297,19 @@ export class FakeHerdr implements HerdrClient {
     const isBrief = text.includes('<crew-brief');
     const turn = /^<crew-turn chat="(room-[a-z2-7]{8})" round="(\d+)">/u.exec(text);
     const note = /^<crew-message chat="([^"]+)" from="user" kind="approval-note">/u.exec(text);
+    const relay = /^<crew-relay chat="[^"]+" from="bot:([a-z0-9-]+)" hop="(\d)"/u.exec(text);
     this.later(t, isBrief ? Math.min(this.workMs, 200) : this.workMs, () => {
       if (turn) {
         if (this.fakeTurn(t, turn[1]!, Number(turn[2]), text) === 'blocked') return;
+      } else if (relay) {
+        const bot = t.env.CREW_BOT ?? '?';
+        const from = relay[1]!;
+        const hop = Number(relay[2]);
+        const actions = this.onRelay({ bot, from, hop, prompt: text }) ?? [
+          { say: `（fake）${from} 找我：已处理` },
+          ...(hop < 2 ? [{ message: { to: from, text: `（fake）${bot} 回复 ${from}` } }] : []),
+        ];
+        if (this.runActions(t, `dm-${bot}`, actions) === 'blocked') return;
       } else if (note) {
         this.writeOutbox(t, '（fake）好的，按你的说明调整。', note[1]!);
       } else if (!isBrief) {
@@ -368,7 +411,7 @@ export class FakeHerdr implements HerdrClient {
     if (!t) return '找不到这个 bot 的终端';
     switch (cmd) {
       case 'block':
-        this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, PERMISSION_SCREEN);
+        this.block(t);
         return '已进入权限审批（Bash 命令）';
       case 'question':
         this.setStatus(t, { state: 'blocked', kind: 'question', msg: '等待回答' }, QUESTION_SCREEN);
@@ -404,8 +447,15 @@ export class FakeHerdr implements HerdrClient {
       case 'exit':
         this.finish(t, 1);
         return '终端已退出';
-      default:
+      default: {
+        // /fake message <botId> <正文>：模拟 crew message
+        const m = /^message ([a-z0-9-]+) ([\s\S]+)$/u.exec(cmd);
+        if (m) {
+          this.writeMessage(t, m[1]!, m[2]!);
+          return `已模拟 crew message 发给 ${m[1]}`;
+        }
         return null;
+      }
     }
   }
 
@@ -426,17 +476,45 @@ export class FakeHerdr implements HerdrClient {
   private fakeTurn(t: FakeTerm, chat: string, round: number, prompt: string): 'ok' | 'blocked' {
     const bot = t.env.CREW_BOT ?? '?';
     const actions = this.onTurn({ bot, chat, round, prompt }) ?? defaultTurn(bot, round, prompt);
+    return this.runActions(t, chat, actions);
+  }
+
+  private runActions(t: FakeTerm, chat: string, actions: FakeTurnAction[]): 'ok' | 'blocked' {
     for (const a of actions) {
       if ('say' in a) this.writeOutbox(t, a.say, chat);
       else if ('pass' in a) this.writeOutbox(t, '', chat, { type: 'pass' });
       else if ('need' in a) this.writeOutbox(t, a.need.question, chat, { type: 'need', options: a.need.options });
       else if ('raw' in a) this.writeRaw(t, a.raw);
+      else if ('message' in a) this.writeMessage(t, a.message.to, a.message.text);
       else if ('block' in a) {
-        this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, PERMISSION_SCREEN);
+        this.block(t);
         return 'blocked';
       }
     }
     return 'ok';
+  }
+
+  /** 进入权限审批。Codex：turn +1、turn 事件带 blocked（和真实 Codex 一样） */
+  private block(t: FakeTerm): void {
+    if (t.agent === 'codex') {
+      t.turn++;
+      this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, CODEX_PERMISSION_SCREEN);
+      if (!this.dropTurnEvents) this.emit({ type: 'turn', address: t.address, turn: t.turn, state: 'blocked' }, t);
+      return;
+    }
+    this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, PERMISSION_SCREEN);
+  }
+
+  /** 测试：让终端里的 bot 执行 crew message（和 crew 脚本一样读转发标记） */
+  botMessage(terminal: string, to: string, text: string): void {
+    this.writeMessage(this.find(terminal), to, text);
+  }
+
+  private writeMessage(t: FakeTerm, to: string, text: string): void {
+    const bot = t.env.CREW_BOT ?? '';
+    const marker = (this.fsOf(t.machine).get(path.join(HOME, '.crew/turn', bot)) ?? '').trim().split(' ');
+    const relay = marker.length === 2 && marker[0] === 'relay' ? `relay: ${marker[1]}\n` : '';
+    this.writeRaw(t, `chat: dm-${to}\nts: ${new Date().toISOString()}\ntype: message\n${relay}\n${text}`);
   }
 
   /** 和 crew 脚本一样：发往回合标记里那个 chat 的消息带 turn 头 */
@@ -570,6 +648,16 @@ export class FakeMachineOps implements MachineOps {
 
   async writeText(on: string | null, p: string, content: string): Promise<void> {
     await this.hc.writeFile(on, p, Buffer.from(content));
+  }
+
+  async writeTextAtomic(on: string | null, p: string, content: string): Promise<void> {
+    await this.hc.writeFile(on, p, Buffer.from(content));
+  }
+
+  readonly dirs = new Set<string>();
+  async ensureDir(on: string | null, dir: string): Promise<void> {
+    await this.home(on);
+    this.dirs.add(`${on ?? ''}:${dir}`);
   }
 
   async installExecutable(on: string | null, p: string, content: string): Promise<void> {

@@ -443,6 +443,45 @@ export class ChatStore {
     });
   }
 
+  /**
+   * bot→bot 消息（docs/design.md 11.4）：进目标的 DM，等待投递。afterInsert（写接收账本）在同一把会话锁里执行，
+   * 归档也拿这把锁，所以不会插在两次 fsync 之间。
+   */
+  appendRelay(
+    chatId: string,
+    senderId: string,
+    botMsgId: string,
+    botTs: string | undefined,
+    text: string,
+    hop: number,
+    afterInsert: (m: Message) => Promise<void>,
+  ): Promise<AppendResult> {
+    return this.mutex.run(chatId, async () => {
+      const st = this.mustGet(chatId);
+      const dup = st.byBotMsgId.get(`${senderId}:${botMsgId}`);
+      if (dup) return dup.text === text ? { kind: 'duplicate', message: dup } : { kind: 'conflict', message: dup };
+      const m = await this.insert(st, {
+        from: { kind: 'bot', id: senderId },
+        trust: 'bot',
+        type: 'text',
+        text,
+        botMsgId,
+        ...(botTs ? { botTs } : {}),
+        relay: { from: senderId, hop },
+        delivery: 'queued',
+      });
+      await afterInsert(m);
+      return { kind: 'created', message: m };
+    });
+  }
+
+  /** 带 relay 字段的 bot→bot 消息（启动时补写接收账本用） */
+  relayMessages(): Message[] {
+    const out: Message[] = [];
+    for (const st of this.chats.values()) for (const m of st.messages) if (m.relay && m.botMsgId) out.push(m);
+    return out;
+  }
+
   appendNotice(chatId: string, text: string): Promise<Message> {
     return this.mutex.run(chatId, async () => {
       const st = this.mustGet(chatId);
@@ -527,11 +566,11 @@ export class ChatStore {
     });
   }
 
-  /** 仍在 queued / sending 的用户消息，按 seq 升序。 */
-  pendingUserMessages(chatId: string): Message[] {
+  /** 仍在 queued / sending 的消息（用户消息和 bot→bot 消息；普通 bot 消息没有 delivery），按 seq 升序。 */
+  pendingDeliveries(chatId: string): Message[] {
     const st = this.chats.get(chatId);
     if (!st) return [];
-    return st.messages.filter((m) => m.from.kind === 'user' && (m.delivery === 'queued' || m.delivery === 'sending'));
+    return st.messages.filter((m) => m.delivery === 'queued' || m.delivery === 'sending');
   }
 
   private async saveMeta(st: ChatState, emit = true): Promise<void> {

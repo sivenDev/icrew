@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -207,5 +207,105 @@ describe.each(SHELLS)('crew pass / need / 回合标记（%s）', (shell) => {
       expect(r.code, chat).not.toBe(0);
     }
     rmSync(home, { recursive: true });
+  });
+});
+
+describe.each(SHELLS)('crew message / whoami / 沙箱目录（%s）', (shell) => {
+  const mkHome = () => mkdtempSync(path.join(tmpdir(), 'crew-cli-'));
+  const outbox = (home: string) => path.join(home, '.crew/outbox/fixer');
+  const msgs = (home: string) =>
+    readdirSync(outbox(home))
+      .filter((f) => ID_RE.test(f))
+      .sort()
+      .map((f) => readFileSync(path.join(outbox(home), f), 'utf8'));
+  const marker = (home: string, content: string) => {
+    mkdirSync(path.join(home, '.crew/turn'), { recursive: true });
+    writeFileSync(path.join(home, '.crew/turn/fixer'), content);
+  };
+
+  it('message：发往目标的 dm，type 头；stdin 模式', async () => {
+    const home = mkHome();
+    const r1 = await run(shell, ['message', 'reviewer', '帮忙看看'], { HOME: home, CREW_BOT: 'fixer' });
+    expect(r1.code).toBe(0);
+    expect(r1.stdout).toMatch(/会转给 reviewer/);
+    const r2 = await run(shell, ['message', 'reviewer', '-'], { HOME: home, CREW_BOT: 'fixer' }, '多行\n正文');
+    expect(r2.code).toBe(0);
+    const [a, b] = msgs(home);
+    expect(a).toMatch(/^chat: dm-reviewer\nts: \S+\ntype: message\n\n帮忙看看$/);
+    expect(b).toMatch(/^chat: dm-reviewer\nts: \S+\ntype: message\n\n多行\n正文$/);
+    rmSync(home, { recursive: true });
+  });
+
+  it('message：发给自己、格式不对、空正文都拒绝（不存在的 bot 由 Server 拒绝）', async () => {
+    const home = mkHome();
+    for (const args of [
+      ['message', 'fixer', 'x'],
+      ['message', 'Reviewer', 'x'],
+      ['message', 'reviewer', ''],
+      ['message', 'reviewer'],
+    ]) {
+      const r = await run(shell, args, { HOME: home, CREW_BOT: 'fixer' });
+      expect(r.code, JSON.stringify(args)).not.toBe(0);
+    }
+    expect(existsSync(outbox(home)) ? readdirSync(outbox(home)).filter((f) => ID_RE.test(f)) : []).toEqual([]);
+    rmSync(home, { recursive: true });
+  });
+
+  it('转发标记只给 message 加 relay 头；群回合标记不影响 message', async () => {
+    const home = mkHome();
+    marker(home, 'relay r_abc123\n');
+    await run(shell, ['message', 'reviewer', '回复'], { HOME: home, CREW_BOT: 'fixer' });
+    await run(shell, ['say', 'dm-fixer', '给用户'], { HOME: home, CREW_BOT: 'fixer' });
+    marker(home, 'room-abcdefgh c_1 t_2\n');
+    await run(shell, ['message', 'reviewer', '群回合里发'], { HOME: home, CREW_BOT: 'fixer' });
+    marker(home, 'relay r;bad\n');
+    await run(shell, ['message', 'reviewer', '坏标记'], { HOME: home, CREW_BOT: 'fixer' });
+    const [m1, s1, m2, m3] = msgs(home);
+    expect(m1).toMatch(/^chat: dm-reviewer\nts: \S+\ntype: message\nrelay: r_abc123\n\n回复$/);
+    expect(s1).not.toContain('relay:');
+    expect(m2).not.toMatch(/relay:|turn:/);
+    expect(m3).not.toContain('relay:');
+    rmSync(home, { recursive: true });
+  });
+
+  it('whoami：读资料文件；不存在时非零退出', async () => {
+    const home = mkHome();
+    const miss = await run(shell, ['whoami'], { HOME: home, CREW_BOT: 'fixer' });
+    expect(miss.code).not.toBe(0);
+    expect(miss.stderr).toMatch(/还没生成/);
+    mkdirSync(path.join(home, '.crew/whoami'), { recursive: true });
+    writeFileSync(path.join(home, '.crew/whoami/fixer'), '你是 Fixer（fixer）\n');
+    const ok = await run(shell, ['whoami'], { HOME: home, CREW_BOT: 'fixer' });
+    expect(ok.code).toBe(0);
+    expect(ok.stdout).toBe('你是 Fixer（fixer）\n');
+    rmSync(home, { recursive: true });
+  });
+
+  it('目录已存在且不能 chmod（沙箱）时 say / need 仍然成功，need 不写 TMPDIR', async () => {
+    const home = mkHome();
+    mkdirSync(outbox(home), { recursive: true, mode: 0o700 });
+    // 父目录设成只读：mkdir/chmod 它们都会失败；只有自己的 outbox 目录可写
+    chmodSync(path.join(home, '.crew/outbox'), 0o500);
+    chmodSync(path.join(home, '.crew'), 0o500);
+    const tmpd = mkdtempSync(path.join(tmpdir(), 'crew-tmpdir-'));
+    chmodSync(tmpd, 0o500);
+    try {
+      const s = await run(shell, ['say', 'dm-fixer', 'hi'], { HOME: home, CREW_BOT: 'fixer' });
+      expect(s.code, s.stderr).toBe(0);
+      const n = await run(shell, ['need', 'room-abcdefgh', '选？', '--option', 'A', '--option', 'B'], { HOME: home, CREW_BOT: 'fixer', TMPDIR: tmpd });
+      expect(n.code, n.stderr).toBe(0);
+      expect(readdirSync(outbox(home)).filter((f) => f.startsWith('.tmp'))).toEqual([]);
+    } finally {
+      chmodSync(path.join(home, '.crew'), 0o700);
+      chmodSync(path.join(home, '.crew/outbox'), 0o700);
+      chmodSync(tmpd, 0o700);
+      rmSync(home, { recursive: true });
+      rmSync(tmpd, { recursive: true });
+    }
+  });
+
+  it('version 是 3', async () => {
+    const r = await run(shell, ['version'], {});
+    expect(r.stdout.trim()).toBe('3');
   });
 });

@@ -5,8 +5,11 @@
 
 ## 现状
 
-- 设计：`docs/design.md` 第四稿（经 codex、agy 多轮评审），P1 实现规格在第 8 节。
-- P1 进行中：Claude Code 负责 `packages/shared`（前后端契约）、`packages/server`、`packages/cli`；agy 负责 `packages/web`（任务说明 `docs/tasks/p1-web.md`）。
+- 设计：`docs/design.md`（经 codex、agy 多轮评审）。P1 单聊规格在第 8 节，P2a 群聊规格在第 10 节。
+- 已完成并上线（本机正式服务）：P1 单聊 + 跨机器；P2a 群聊（轮流发言、@、pass、决策卡片、群内审批）。评审记录在 `docs/reviews/`。
+- 分工：Claude Code 负责 `packages/shared`（前后端契约）、`packages/server`、`packages/cli`；agy 负责 `packages/web`（任务说明在 `docs/tasks/`）。
+  流程：设计 → agy、codex 评审 → 实现 → 交叉评审 → 真机冒烟。
+- 下一步：P2b（Codex bot、⌘K 搜索、接管已运行的 Agent、`crew message` 跨会话、`crew whoami/profile`）；上云放到最后。
 - 已定：TypeScript（Server 直接跑 `.ts`，无构建）、Web(PWA) 优先、名字叫 Crew、新仓库 `git@github.com:sivenDev/icrew.git`。
 
 ## 常用命令

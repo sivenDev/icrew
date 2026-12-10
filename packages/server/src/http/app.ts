@@ -16,6 +16,7 @@ import {
   EntityId,
   LoginRequest,
   MessagesPageQuery,
+  SearchQuery,
   ReadRequest,
   ResolveApprovalRequest,
   SendMessageRequest,
@@ -200,6 +201,10 @@ export function createApp(deps: AppDeps): Hono<{ Variables: Vars }> {
 
   // ---------- 机器与 bot ----------
   app.get('/api/machines', (c) => c.json(crew.listMachines()));
+  app.get('/api/search', (c) => {
+    const q = query(c, SearchQuery);
+    return c.json(crew.search(q.q, q.limit));
+  });
   app.get('/api/bots', (c) => c.json(crew.listBots()));
 
   app.post('/api/bots', async (c) => {

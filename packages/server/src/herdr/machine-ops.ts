@@ -8,6 +8,10 @@ export interface MachineOps {
   home(on: string | null): Promise<string>;
   /** 写入普通文本文件（0600，目录不存在就建） */
   writeText(on: string | null, path: string, content: string): Promise<void>;
+  /** 先写同目录的临时文件再 mv 覆盖：读的一方不会看到半份内容（docs/design.md 11.5） */
+  writeTextAtomic(on: string | null, path: string, content: string): Promise<void>;
+  /** mkdir -p，并把目录设成 700（umask 077） */
+  ensureDir(on: string | null, dir: string): Promise<void>;
   /** 写入并 chmod 755 */
   installExecutable(on: string | null, path: string, content: string): Promise<void>;
   /** 目录里的文件名（不含子目录），目录不存在返回 [] */
@@ -43,6 +47,17 @@ export class RealMachineOps implements MachineOps {
     const dir = path.slice(0, path.lastIndexOf('/'));
     await this.sh(on, 'umask 077 && mkdir -p "$1"', [dir]);
     await this.hc.writeFile(on, path, Buffer.from(content, 'utf8'));
+  }
+
+  async writeTextAtomic(on: string | null, path: string, content: string): Promise<void> {
+    const slash = path.lastIndexOf('/');
+    const tmp = `${path.slice(0, slash)}/.${path.slice(slash + 1)}.tmp`;
+    await this.writeText(on, tmp, content);
+    await this.sh(on, 'mv -f -- "$1" "$2"', [tmp, path]);
+  }
+
+  async ensureDir(on: string | null, dir: string): Promise<void> {
+    await this.sh(on, 'umask 077 && mkdir -p "$1" && chmod 700 "$1"', [dir]);
   }
 
   async installExecutable(on: string | null, path: string, content: string): Promise<void> {

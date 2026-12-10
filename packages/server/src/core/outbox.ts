@@ -16,9 +16,10 @@ export const NEED_QUESTION_MAX = 300;
 export const NEED_OPTION_MAX = 100;
 
 const TURN_ID = /^[A-Za-z0-9_-]{1,64}$/;
-const KNOWN = new Set(['chat', 'ts', 'type', 'turn', 'option']);
+const KNOWN = new Set(['chat', 'ts', 'type', 'turn', 'option', 'relay']);
+const RELAY_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
-export type OutboxType = 'say' | 'pass' | 'need';
+export type OutboxType = 'say' | 'pass' | 'need' | 'message';
 
 export type ParsedOutbox =
   | {
@@ -29,6 +30,8 @@ export type ParsedOutbox =
       /** say：正文；need：问题；pass：空 */
       text: string;
       turn?: { cycleId: string; turnId: string };
+      /** message：发送时处在哪个转发回合里（crew.sh 从转发标记读） */
+      relay?: string;
       /** need 的选项 */
       options: string[];
     }
@@ -51,7 +54,8 @@ export function parseOutboxFile(content: string): ParsedOutbox {
   const chat = headers.get('chat');
   if (!chat) return { ok: false, reason: '缺少 chat' };
   const rawType = headers.get('type') ?? 'say';
-  if (rawType !== 'say' && rawType !== 'pass' && rawType !== 'need') return { ok: false, reason: `未知的消息类型：${rawType.slice(0, 20)}` };
+  if (rawType !== 'say' && rawType !== 'pass' && rawType !== 'need' && rawType !== 'message')
+    return { ok: false, reason: `未知的消息类型：${rawType.slice(0, 20)}` };
   const type: OutboxType = rawType;
   const text = content.slice(sep + 2);
   let turn: { cycleId: string; turnId: string } | undefined;
@@ -61,7 +65,12 @@ export function parseOutboxFile(content: string): ParsedOutbox {
     if (!cycleId || !turnId || extra !== undefined || !TURN_ID.test(cycleId) || !TURN_ID.test(turnId)) return { ok: false, reason: 'turn 头格式不对' };
     turn = { cycleId, turnId };
   }
-  if (type === 'say' && text.length === 0) return { ok: false, reason: '正文为空' };
+  const relay = headers.get('relay');
+  if (relay !== undefined) {
+    if (type !== 'message') return { ok: false, reason: '只有 message 可以带 relay 头' };
+    if (!RELAY_ID.test(relay)) return { ok: false, reason: 'relay 头格式不对' };
+  }
+  if ((type === 'say' || type === 'message') && text.length === 0) return { ok: false, reason: '正文为空' };
   if (type !== 'need' && options.length > 0) return { ok: false, reason: '只有 need 可以带选项' };
   if (type === 'need') {
     const q = text.trim();
@@ -82,6 +91,7 @@ export function parseOutboxFile(content: string): ParsedOutbox {
     ...(ts ? { ts } : {}),
     text: type === 'need' ? text.trim() : text,
     ...(turn ? { turn } : {}),
+    ...(relay ? { relay } : {}),
     options,
   };
 }
