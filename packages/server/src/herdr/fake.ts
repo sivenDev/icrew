@@ -505,6 +505,25 @@ export class FakeHerdr implements HerdrClient {
     this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, PERMISSION_SCREEN);
   }
 
+  /** 测试：先报 blocked、屏幕还是「Working」，ms 之后才画出权限框（真实 Codex 实测，状态不再变） */
+  blockLate(terminal: string, ms: number): void {
+    const t = this.find(terminal);
+    if (t.agent === 'codex') t.turn++;
+    this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, '\n• Working (3s • esc to interrupt)\n› Ask Codex to do anything\n');
+    // turn 事件比 status 晚到（实测）
+    if (t.agent === 'codex' && !this.dropTurnEvents)
+      this.later(t, Math.min(200, ms), () => this.emit({ type: 'turn', address: t.address, turn: t.turn, state: 'blocked' }, t));
+    this.later(t, ms, () => {
+      t.screen = t.agent === 'codex' ? CODEX_PERMISSION_SCREEN : PERMISSION_SCREEN;
+    });
+  }
+
+  /** 测试：直接改屏幕（不发状态事件），比如模拟用户在终端里移动了光标 */
+  editScreen(terminal: string, fn: (screen: string) => string): void {
+    const t = this.find(terminal);
+    t.screen = fn(t.screen);
+  }
+
   /** 测试：让终端里的 bot 执行 crew message（和 crew 脚本一样读转发标记） */
   botMessage(terminal: string, to: string, text: string): void {
     this.writeMessage(this.find(terminal), to, text);

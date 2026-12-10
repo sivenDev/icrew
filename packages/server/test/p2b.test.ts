@@ -18,7 +18,7 @@ interface Env {
 }
 const envs: Env[] = [];
 
-async function setup(opts: { home?: string; hc?: FakeHerdr } = {}): Promise<Env> {
+async function setup(opts: { home?: string; hc?: FakeHerdr; timings?: Record<string, number> } = {}): Promise<Env> {
   const home = opts.home ?? mkdtempSync(path.join(tmpdir(), 'crew-p2b-'));
   const paths = new Paths(home);
   const { config } = await loadOrInitConfig(paths);
@@ -33,7 +33,7 @@ async function setup(opts: { home?: string; hc?: FakeHerdr } = {}): Promise<Env>
     cliScript: '#!/bin/sh\n',
     emit: (e) => events.push(e),
     fakeControl: (t, c) => hc.control(t, c),
-    timings: { handshakeMs: 3000, probeMs: 20, machinePollMs: 30, sweepMs: 60_000, workingPullMs: 50, pullSoftDeadlineMs: 2000, relayRetryMs: 50 },
+    timings: { handshakeMs: 3000, probeMs: 20, machinePollMs: 30, sweepMs: 60_000, workingPullMs: 50, pullSoftDeadlineMs: 2000, relayRetryMs: 50, ...opts.timings },
   });
   hc.onNotify = (botId, token) => crew.checkBotToken(botId, token) && crew.notify(botId);
   await crew.start();
@@ -291,6 +291,66 @@ describe('Codex bot', () => {
     expect(e.hc.keysPressed.at(-1)!.keys).toEqual(['down', 'down', 'enter']);
     await relayIdle(e);
     await until(() => texts(e, 'dm-b').includes('bot:收到：先别删'));
+  });
+
+  it('先报 blocked、提示框稍后才画出来：建卡时重读几次，得到能解析的卡片', async () => {
+    const e = await setup();
+    await newBot(e, 'cx', { agent: 'codex' });
+    await ready(e, 'cx');
+    e.hc.blockLate(term(e, 'cx'), 700);
+    const a = await until(() => e.crew.approvals.list()[0]);
+    expect(a.kind).toBe('permission');
+    expect(a.command).toBe('rm -rf dist && pnpm build');
+  });
+
+  it('提示框很久才画出来：先出 unknown 卡片，之后定时重读换成能解析的卡片', async () => {
+    const e = await setup({ timings: { occTickMs: 100 } });
+    await newBot(e, 'cx', { agent: 'codex' });
+    await ready(e, 'cx');
+    e.hc.blockLate(term(e, 'cx'), 3000);
+    const u = await until(() => e.crew.approvals.list()[0]);
+    expect(u.kind).toBe('unknown');
+    const p = await until(() => e.crew.approvals.list().find((x) => x.kind === 'permission'), 6000);
+    expect(p.command).toBe('rm -rf dist && pnpm build');
+    expect(e.crew.approvals.get(u.id)!.state).toBe('expired');
+    expect(e.crew.approvals.list()).toHaveLength(1);
+  });
+
+  it('卡片一出现就点（读屏重试期间 turn 已 +1）：复核通过，按键成功', async () => {
+    const e = await setup();
+    await newBot(e, 'cx', { agent: 'codex' });
+    await ready(e, 'cx');
+    e.hc.blockLate(term(e, 'cx'), 700);
+    const a = await until(() => e.crew.approvals.list()[0]);
+    const r = await e.crew.resolveApproval(a.id, 'o1', undefined);
+    expect(r.state).toBe('resolved');
+    expect(e.hc.keysPressed.at(-1)!.keys).toEqual(['enter']);
+  });
+
+  it('turn 事件丢了：卡片的 turn 以 hc 为准，复核照样通过', async () => {
+    const e = await setup();
+    await newBot(e, 'cx', { agent: 'codex' });
+    await ready(e, 'cx');
+    e.hc.dropTurnEvents = true;
+    e.hc.blockLate(term(e, 'cx'), 100);
+    const a = await until(() => e.crew.approvals.list()[0]);
+    expect((await e.crew.resolveApproval(a.id, 'o1', undefined)).state).toBe('resolved');
+  });
+
+  it('用户在终端里移动了光标：点的卡片作废，马上出一张按新光标算键的卡片', async () => {
+    const e = await setup();
+    await newBot(e, 'cx', { agent: 'codex' });
+    await ready(e, 'cx');
+    e.hc.blockLate(term(e, 'cx'), 50);
+    const a = await until(() => e.crew.approvals.list().find((x) => x.kind === 'permission'));
+    e.hc.editScreen(term(e, 'cx'), (sc) => sc.replace('› 1. Yes', '  1. Yes').replace('  2. Yes', '› 2. Yes'));
+    expect((await e.crew.resolveApproval(a.id, 'o1', undefined)).state).toBe('expired');
+    expect(e.hc.keysPressed).toHaveLength(0);
+    const b = await until(() => e.crew.approvals.list().find((x) => x.id !== a.id && x.state === 'pending'));
+    expect(b.kind).toBe('permission');
+    await until(() => texts(e, 'dm-cx').some((t) => t.includes('已重新生成审批卡片')));
+    await e.crew.resolveApproval(b.id, 'o1', undefined);
+    expect(e.hc.keysPressed.at(-1)!.keys).toEqual(['up', 'enter']);
   });
 
   it('acceptEdits 对 Codex 不可用（契约校验）', async () => {

@@ -563,7 +563,21 @@ export class Crew {
       return await this.resolveWithNote(pre, optionId, note!);
     } finally {
       if (this.approvals.get(id)?.state !== 'pending') this.controlApprovals.delete(id);
+      // 复核判定「提示框变了」但 bot 还停在 blocked：马上重新建卡，不让用户手里没有卡片
+      if (pre && this.approvals.get(id)?.state === 'expired') void this.rebuildApproval(pre.botId);
     }
+  }
+
+  private async rebuildApproval(botId: string): Promise<void> {
+    const rt = this.rt.get(botId);
+    if (!rt?.terminal || rt.phase === 'stopped' || rt.status?.state !== 'blocked' || this.approvals.pendingFor(rt.terminal)) return;
+    const a = await this.approvals.onBlocked(this.blockedCtx(botId, rt.status.kind ?? null)).catch((err) => {
+      this.log(`重新建审批卡片失败：${String(err)}`);
+      return null;
+    });
+    if (!a) return;
+    if (this.chats.isRoom(a.chatId)) this.controlApprovals.add(a.id);
+    await this.chats.appendNotice(a.chatId, `提示框还在，已重新生成审批卡片：${a.title}`).catch(() => {});
   }
 
   private async resolvePlain(id: string, optionId: string, note: string | undefined): Promise<Approval> {
@@ -967,7 +981,27 @@ export class Crew {
   }
 
   private occTick(): void {
-    for (const id of this.rt.keys()) this.checkOcc(id);
+    for (const id of this.rt.keys()) {
+      this.checkOcc(id);
+      this.refreshUnknownApproval(id);
+    }
+  }
+
+  /** 一直 blocked、卡片还是 unknown：重新读屏，提示框画出来了就换成能解析的卡片（签名不同，旧卡片作废） */
+  private refreshUnknownApproval(id: string): void {
+    const rt = this.rt.get(id);
+    if (!rt?.terminal || rt.phase === 'stopped' || rt.status?.state !== 'blocked') return;
+    const term = rt.terminal;
+    if (this.approvals.pendingFor(term)?.kind !== 'unknown') return;
+    void this.approvals
+      .upgradeUnknown(this.blockedCtx(id, rt.status.kind ?? null))
+      .then(async (a) => {
+        if (!a) return;
+        if (this.chats.isRoom(a.chatId)) this.controlApprovals.add(a.id);
+        if (rt.terminal === term && rt.status?.state === 'blocked') this.approvals.onBlockedTurn(term, rt.turn);
+        await this.chats.appendNotice(a.chatId, `${this.bots.get(id)?.name ?? id} 需要你审批：${a.title}`).catch(() => {});
+      })
+      .catch((err) => this.log(`刷新审批卡片失败：${String(err)}`));
   }
 
   // ---- 群回合用的接口 ----
@@ -1817,6 +1851,7 @@ export class Crew {
       statusMs: kind === null && rt.status === null ? null : rt.statusMs,
       turn: rt.turn,
       kind,
+      turnNow: () => rt.turn,
     };
   }
 

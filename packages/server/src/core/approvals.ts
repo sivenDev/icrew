@@ -4,7 +4,7 @@ import type { Paths } from '../config.ts';
 import { buildApprovalView, unknownView, type ApprovalView } from '../approvals/approval-view.ts';
 import { buildCodexView } from '../approvals/codex-view.ts';
 import { HcError, type HerdrClient } from '../herdr/types.ts';
-import { appendJsonlSynced, KeyedMutex, newId, nowIso, type VerClock } from '../util.ts';
+import { appendJsonlSynced, KeyedMutex, newId, nowIso, sleep, type VerClock } from '../util.ts';
 
 /** 建卡和按键前的复核必须用同一个解析器（docs/design.md 11.3） */
 function parseScreen(agent: AgentKind, screen: string): ApprovalView | null {
@@ -36,6 +36,8 @@ export interface BlockedContext {
   turn: number;
   /** hc 报的 blocked kind；启动探测时为 null */
   kind: string | null;
+  /** 建卡时（读屏之后）的最新 turn：读屏重试期间 Codex 的 turn 可能已经 +1 */
+  turnNow?: () => number;
 }
 
 /** 读当前状态（setState 会替换 approval 对象，避免 TS 按旧值收窄） */
@@ -55,7 +57,13 @@ export class Approvals {
   private readonly clock: VerClock;
   private readonly emit: (a: Approval) => void;
 
-  constructor(hc: HerdrClient, paths: Paths, clock: VerClock, emit: (a: Approval) => void) {
+  /** 进入 blocked 时屏幕上的提示框可能还没画出来（Codex 实测）：认不出来就隔这么久再读，最多 renderRetries 次 */
+  private readonly renderRetryMs: number;
+  private readonly renderRetries: number;
+
+  constructor(hc: HerdrClient, paths: Paths, clock: VerClock, emit: (a: Approval) => void, render: { retryMs?: number; retries?: number } = {}) {
+    this.renderRetryMs = render.retryMs ?? 500;
+    this.renderRetries = render.retries ?? 4;
     this.hc = hc;
     this.paths = paths;
     this.clock = clock;
@@ -90,9 +98,39 @@ export class Approvals {
     const b0 = this.epoch(bKey);
     return this.building.run(ctx.terminal, async () => {
       if (this.epoch(tKey) !== t0 || this.epoch(bKey) !== b0) return null;
-      const text = screen ?? (await this.hc.read(ctx.terminal)).text;
+      let text = screen ?? (await this.hc.read(ctx.terminal)).text;
+      if (screen === undefined && ctx.kind !== 'auth' && ctx.statusMs !== null) {
+        for (let i = 0; i < this.renderRetries && !parseScreen(ctx.agent, text); i++) {
+          await sleep(this.renderRetryMs);
+          if (this.epoch(tKey) !== t0 || this.epoch(bKey) !== b0) return null;
+          text = (await this.hc.read(ctx.terminal)).text;
+        }
+      }
       if (this.epoch(tKey) !== t0 || this.epoch(bKey) !== b0) return null;
-      return this.build(ctx, text);
+      return this.build(await this.freshCtx(ctx), text);
+    });
+  }
+
+  /** 卡片记的 statusMs / turn 以读屏之后 hc 报的为准（本地的 turn 可能落后：事件晚到或丢了），复核才比得上 */
+  private async freshCtx(ctx: BlockedContext): Promise<BlockedContext> {
+    if (ctx.statusMs === null) return ctx;
+    const t = await this.hc.get(ctx.terminal).catch(() => null);
+    if (!t || t.state !== 'live' || t.status?.state !== 'blocked') return ctx;
+    return { ...ctx, statusMs: t.statusMs, turn: t.turn };
+  }
+
+  /** 现有卡片是 unknown 时重新读屏：认得出来才换成新卡片；还认不出来什么都不做（unknown 的签名随屏幕跳动，不能反复重建） */
+  upgradeUnknown(ctx: BlockedContext): Promise<Approval | null> {
+    const tKey = `t:${ctx.terminal}`;
+    const bKey = `b:${ctx.botId}`;
+    const t0 = this.epoch(tKey);
+    const b0 = this.epoch(bKey);
+    return this.building.run(ctx.terminal, async () => {
+      if (this.pendingFor(ctx.terminal)?.kind !== 'unknown') return null;
+      const text = (await this.hc.read(ctx.terminal)).text;
+      if (this.epoch(tKey) !== t0 || this.epoch(bKey) !== b0) return null;
+      if (!parseScreen(ctx.agent, text)) return null;
+      return this.build(await this.freshCtx(ctx), text);
     });
   }
 
@@ -153,7 +191,7 @@ export class Approvals {
       agent: ctx.agent,
       terminal: ctx.terminal,
       statusMs: ctx.statusMs,
-      turn: ctx.turn,
+      turn: Math.max(ctx.turn, ctx.turnNow?.() ?? 0),
       signature: view.signature,
       keys: new Map(view.options.map((o) => [o.id, o.keys])),
     };
