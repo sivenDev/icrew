@@ -130,6 +130,8 @@ interface FakeTerm {
   /** 目录信任框：status 为 null、要用 down+enter 选「信任」 */
   trustPending: boolean;
   noNotify: boolean;
+  /** 报过 idle：之后 status 为 null 是回合结束后的空闲，不是启动中 */
+  wasReady?: boolean;
   timers: Set<NodeJS.Timeout>;
 }
 
@@ -155,6 +157,8 @@ export interface FakeOptions {
   workMs?: number;
   /** 起终端后多久报 idle */
   bootMs?: number;
+  /** 和真实 Claude 一样：回合结束后 status 变成 null（done → turn → null） */
+  nullAfterTurn?: boolean;
 }
 
 export class FakeHerdr implements HerdrClient {
@@ -169,12 +173,37 @@ export class FakeHerdr implements HerdrClient {
   onNotify: (botId: string, token: string) => void = () => {};
   /** 测试注入：群回合里做什么。返回 null 用默认行为 */
   onTurn: (ctx: FakeTurnContext) => FakeTurnAction[] | null = () => null;
+  /** 测试注入：send 之前抛这个错（返回 null 照常发） */
+  sendFault: (terminal: string, text: string) => HcError | null = () => null;
+  /** 测试：回合结束不发 turn 事件（丢事件） */
+  dropTurnEvents = false;
+  private streamGapOn = false;
   private readonly workMs: number;
   private readonly bootMs: number;
+  private readonly nullAfterTurn: boolean;
 
   constructor(opts: FakeOptions = {}) {
     this.workMs = opts.workMs ?? 1500;
     this.bootMs = opts.bootMs ?? 300;
+    this.nullAfterTurn = opts.nullAfterTurn ?? false;
+  }
+
+  /** 测试：事件流断开（之后的事件都丢掉），直到 streamResume() 发一份快照 */
+  streamGap(): void {
+    for (const s of this.subs) s.fn({ type: 'stream_down' });
+    this.streamGapOn = true;
+  }
+
+  streamResume(): void {
+    this.streamGapOn = false;
+    for (const s of this.subs)
+      s.fn({ type: 'snapshot', terminals: [...this.terms.values()].filter((t) => this.visible(t) && matches(t.labels, s.labels)).map((t) => this.view(t)) });
+  }
+
+  /** 测试：发一个带指定状态的 turn 事件（turn 号不变） */
+  emitTurnState(terminal: string, state: 'working' | 'done'): void {
+    const t = this.find(terminal);
+    this.emit({ type: 'turn', address: t.address, turn: t.turn, state }, t);
   }
 
   // ---------- HerdrClient ----------
@@ -222,13 +251,15 @@ export class FakeHerdr implements HerdrClient {
   async send(terminal: string, text: string): Promise<SendResult> {
     const t = this.live(terminal);
     if (t.status?.state === 'blocked') throw new HcError('blocked', 'program is blocked');
+    const fault = this.sendFault(terminal, text);
+    if (fault) throw fault;
     this.sent.push({ terminal, text });
-    if (t.status === null) {
+    if (t.status === null && !t.wasReady) {
       // 和真实情况一样：在信任框里打字回车 = 选当前高亮的「No, exit」
       if (t.trustPending) this.finish(t, 1);
       return { turn: t.turn, status: null, started: null };
     }
-    const before = t.status.state;
+    const before = t.status?.state ?? null;
     this.setStatus(t, { state: 'working', msg: '处理中' });
     const isBrief = text.includes('<crew-brief');
     const turn = /^<crew-turn chat="(room-[a-z2-7]{8})" round="(\d+)">/u.exec(text);
@@ -443,7 +474,8 @@ export class FakeHerdr implements HerdrClient {
   private endTurn(t: FakeTerm): void {
     t.turn++;
     this.setStatus(t, { state: 'done', msg: '' }, IDLE_SCREEN);
-    this.emit({ type: 'turn', address: t.address, turn: t.turn, state: 'done' }, t);
+    if (!this.dropTurnEvents) this.emit({ type: 'turn', address: t.address, turn: t.turn, state: 'done' }, t);
+    if (this.nullAfterTurn) this.setStatus(t, null);
   }
 
   private finish(t: FakeTerm, code: number | null): void {
@@ -455,8 +487,9 @@ export class FakeHerdr implements HerdrClient {
     this.emit({ type: 'finished', address: t.address, exitCode: code, reason: code === null ? 'killed' : 'exited' }, t);
   }
 
-  private setStatus(t: FakeTerm, status: HcStatus, screen?: string): void {
+  private setStatus(t: FakeTerm, status: HcStatus | null, screen?: string): void {
     if (t.state !== 'live') return;
+    if (status?.state === 'idle') t.wasReady = true;
     t.status = status;
     t.statusMs = Date.now();
     if (screen !== undefined) t.screen = screen;
@@ -472,7 +505,7 @@ export class FakeHerdr implements HerdrClient {
   }
 
   private emit(e: HcEvent, t: FakeTerm): void {
-    if (!this.visible(t)) return;
+    if (!this.visible(t) || this.streamGapOn) return;
     for (const s of this.subs) if (matches(t.labels, s.labels)) s.fn(e);
   }
 
@@ -600,7 +633,10 @@ function idNow(): string {
  * 本次讨论的用户消息里有 /need → 发决策卡片；有 /block → 进入权限审批。
  */
 function defaultTurn(bot: string, round: number, prompt: string): FakeTurnAction[] {
-  const requests = prompt.slice(prompt.indexOf('本次讨论要处理的用户消息'), prompt.indexOf('\n---\n'));
+  // 只看本次请求段，不看历史和暂存段（历史里的旧 /need 不能再触发）
+  const start = prompt.indexOf('本次讨论要处理的用户消息');
+  const ends = ['其他新消息', '你之前忙时暂存的消息', '\n---\n'].map((m) => prompt.indexOf(m, start)).filter((i) => i > 0);
+  const requests = prompt.slice(start, Math.min(...ends));
   if (round > 1) return [{ pass: true }];
   if (requests.includes('/need')) return [{ need: { question: `（fake）${bot} 问：先做哪个？`, options: ['先修 bug', '先写测试', '都不做'] } }];
   if (requests.includes('/block')) return [{ block: true }];

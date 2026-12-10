@@ -122,6 +122,14 @@ try {
     );
   }
 
+  // 第二条 DM：回合结束后 status 常变成 null，投递不能卡住
+  for (const id of ['test-local', 'test-remote'])
+    await crew.sendUserMessage(`dm-${id}`, '冒烟测试第二条：请用 crew say 回复一句「pong2」，然后什么都不要做。', `smoke2-${id}`);
+  for (const id of ['test-local', 'test-remote']) await until(`${id} 回复 pong2`, () => botReplies(id).some((m) => /pong2/i.test(m.text)), 180_000);
+  log('✅ 第二条 DM 也收到回复');
+  // 等这一轮彻底结束：否则群讨论开始时它还算「忙」，会被跳过到第 2 轮（这是规格行为，但冒烟要验证 @ 顺序）
+  for (const id of ['test-local', 'test-remote']) await until(`${id} 空闲`, () => ['idle', 'done'].includes(crew.getBot(id).status.state), 120_000);
+
   // ---- 群聊 ----
   const room = await crew.createRoom({ title: '冒烟测试群', goal: '验证群聊轮流发言', members: ['test-local', 'test-remote'] });
   const roomMsgs = () => crew.chats.page(room.id, undefined, 200).messages;

@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractLoginFragmentToken,
+  formatTurnPhase,
+  formatTurnResultBadge,
   getQueuedReason,
+  isRecentTimestamp,
+  parseApprovalReplyId,
   shouldSubmitOnEnter,
   validateBotId,
   validateCwd,
@@ -63,5 +67,27 @@ describe('format & validation helpers', () => {
     expect(
       shouldSubmitOnEnter({ key: 'Enter', shiftKey: false, isComposing: true, isCoarsePointer: false }),
     ).toBe(false);
+  });
+
+  it('P2a: formats turn phase with countdown, turn result badges, recency, and approval replyTo', () => {
+    const now = Date.parse('2026-12-10T04:00:00.000Z');
+    expect(formatTurnPhase('waiting', '2026-12-10T04:02:15.000Z', now)).toBe('等待中（剩 2分15秒）');
+    expect(formatTurnPhase('waiting', '2026-12-10T04:00:30.000Z', now)).toBe('等待中（剩 30秒）');
+    expect(formatTurnPhase('working')).toBe('思考中');
+    expect(formatTurnPhase('blocked')).toBe('等审批');
+    expect(formatTurnPhase('collecting')).toBe('整理中');
+
+    expect(formatTurnResultBadge('passed')).toBe('跳过');
+    expect(formatTurnResultBadge('busy')).toBe('忙');
+    expect(formatTurnResultBadge('failed')).toBe('失败');
+    expect(formatTurnResultBadge('timeout')).toBe('超时');
+    expect(formatTurnResultBadge('spoke')).toBeNull();
+
+    expect(isRecentTimestamp('2026-12-10T03:59:40.000Z', now)).toBe(true);
+    expect(isRecentTimestamp('2026-12-10T03:59:00.000Z', now)).toBe(false);
+
+    expect(parseApprovalReplyId('approval:a_123')).toBe('a_123');
+    expect(parseApprovalReplyId('m_need1')).toBeNull();
+    expect(parseApprovalReplyId(undefined)).toBeNull();
   });
 });

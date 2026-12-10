@@ -6,9 +6,11 @@ import {
   sanitizeLinkHref,
   type MarkdownToken,
 } from '../lib/markdown.ts';
+import { segmentTextByMentions } from '../lib/mentions.ts';
 
 interface SafeMarkdownProps {
   content: string;
+  mentions?: readonly string[];
   className?: string;
 }
 
@@ -20,23 +22,46 @@ interface SafeMarkdownProps {
  * - Images rendered as safe text/link (respecting strict CSP img-src 'self')
  * - Never renders interactive buttons or forms
  */
-export function SafeMarkdown({ content, className }: SafeMarkdownProps) {
+export function SafeMarkdown({ content, mentions, className }: SafeMarkdownProps) {
   const tokens = parseMarkdownTokens(content);
-  return <div className={className ? `crew-md ${className}` : 'crew-md'}>{renderBlockTokens(tokens)}</div>;
+  return (
+    <div className={className ? `crew-md ${className}` : 'crew-md'}>
+      {renderBlockTokens(tokens, mentions)}
+    </div>
+  );
 }
 
-function renderBlockTokens(tokens: readonly MarkdownToken[]): ReactNode[] {
-  return tokens.map((token, idx) => renderBlockToken(token, idx));
+function renderPlainText(text: string, mentions?: readonly string[]): ReactNode {
+  const segments = segmentTextByMentions(text, mentions);
+  if (segments.length === 1 && segments[0]!.kind === 'text') {
+    return text;
+  }
+  return segments.map((seg, i) =>
+    seg.kind === 'mention' ? (
+      <span
+        key={i}
+        className="rounded bg-indigo-100 px-1 py-0.5 font-medium text-indigo-700"
+      >
+        {seg.text}
+      </span>
+    ) : (
+      <span key={i}>{seg.text}</span>
+    ),
+  );
 }
 
-function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
+function renderBlockTokens(tokens: readonly MarkdownToken[], mentions?: readonly string[]): ReactNode[] {
+  return tokens.map((token, idx) => renderBlockToken(token, idx, mentions));
+}
+
+function renderBlockToken(token: MarkdownToken, key: number, mentions?: readonly string[]): ReactNode {
   switch (token.type) {
     case 'space':
       return null;
 
     case 'heading': {
       const t = token as Tokens.Heading;
-      const children = renderInlineTokens(t.tokens);
+      const children = renderInlineTokens(t.tokens, mentions);
       switch (t.depth) {
         case 1:
           return (
@@ -69,7 +94,7 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
       const t = token as Tokens.Paragraph;
       return (
         <p key={key} className="my-1.5 leading-relaxed break-words first:mt-0 last:mb-0">
-          {renderInlineTokens(t.tokens)}
+          {renderInlineTokens(t.tokens, mentions)}
         </p>
       );
     }
@@ -77,9 +102,9 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
     case 'text': {
       const t = token as Tokens.Text;
       if (t.tokens && t.tokens.length > 0) {
-        return <span key={key}>{renderInlineTokens(t.tokens)}</span>;
+        return <span key={key}>{renderInlineTokens(t.tokens, mentions)}</span>;
       }
-      return <span key={key}>{decodeBasicEntities(t.text)}</span>;
+      return <span key={key}>{renderPlainText(decodeBasicEntities(t.text), mentions)}</span>;
     }
 
     case 'code': {
@@ -105,7 +130,7 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
           key={key}
           className="my-2 border-l-3 border-slate-300 bg-slate-50/70 py-1 pr-2 pl-3 text-slate-700"
         >
-          {renderBlockTokens(t.tokens)}
+          {renderBlockTokens(t.tokens, mentions)}
         </blockquote>
       );
     }
@@ -130,7 +155,7 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
                   {item.checked ? '[x]' : '[ ]'}
                 </span>
               ) : null}
-              {renderListItemTokens(item.tokens)}
+              {renderListItemTokens(item.tokens, mentions)}
             </li>
           ))}
         </ListTag>
@@ -150,7 +175,7 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
                     style={{ textAlign: t.align[ci] ?? undefined }}
                     className="border-b border-slate-200 px-2.5 py-1.5 font-semibold whitespace-nowrap"
                   >
-                    {renderInlineTokens(cell.tokens)}
+                    {renderInlineTokens(cell.tokens, mentions)}
                   </th>
                 ))}
               </tr>
@@ -164,7 +189,7 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
                       style={{ textAlign: t.align[ci] ?? undefined }}
                       className="px-2.5 py-1.5 align-top break-words"
                     >
-                      {renderInlineTokens(cell.tokens)}
+                      {renderInlineTokens(cell.tokens, mentions)}
                     </td>
                   ))}
                 </tr>
@@ -202,29 +227,35 @@ function renderBlockToken(token: MarkdownToken, key: number): ReactNode {
   }
 }
 
-function renderListItemTokens(tokens: readonly MarkdownToken[]): ReactNode[] {
+function renderListItemTokens(tokens: readonly MarkdownToken[], mentions?: readonly string[]): ReactNode[] {
   return tokens.map((token, idx) => {
     if (token.type === 'text') {
       const t = token as Tokens.Text;
-      return <span key={idx}>{t.tokens ? renderInlineTokens(t.tokens) : decodeBasicEntities(t.text)}</span>;
+      return (
+        <span key={idx}>
+          {t.tokens
+            ? renderInlineTokens(t.tokens, mentions)
+            : renderPlainText(decodeBasicEntities(t.text), mentions)}
+        </span>
+      );
     }
-    return renderBlockToken(token, idx);
+    return renderBlockToken(token, idx, mentions);
   });
 }
 
-function renderInlineTokens(tokens: readonly MarkdownToken[] | undefined): ReactNode[] {
+function renderInlineTokens(tokens: readonly MarkdownToken[] | undefined, mentions?: readonly string[]): ReactNode[] {
   if (!tokens) return [];
-  return tokens.map((token, idx) => renderInlineToken(token, idx));
+  return tokens.map((token, idx) => renderInlineToken(token, idx, mentions));
 }
 
-function renderInlineToken(token: MarkdownToken, key: number): ReactNode {
+function renderInlineToken(token: MarkdownToken, key: number, mentions?: readonly string[]): ReactNode {
   switch (token.type) {
     case 'text': {
       const t = token as Tokens.Text;
       if (t.tokens && t.tokens.length > 0) {
-        return <span key={key}>{renderInlineTokens(t.tokens)}</span>;
+        return <span key={key}>{renderInlineTokens(t.tokens, mentions)}</span>;
       }
-      return <span key={key}>{decodeBasicEntities(t.text)}</span>;
+      return <span key={key}>{renderPlainText(decodeBasicEntities(t.text), mentions)}</span>;
     }
 
     case 'escape': {
@@ -236,7 +267,7 @@ function renderInlineToken(token: MarkdownToken, key: number): ReactNode {
       const t = token as Tokens.Strong;
       return (
         <strong key={key} className="font-semibold text-slate-900">
-          {renderInlineTokens(t.tokens)}
+          {renderInlineTokens(t.tokens, mentions)}
         </strong>
       );
     }
@@ -245,7 +276,7 @@ function renderInlineToken(token: MarkdownToken, key: number): ReactNode {
       const t = token as Tokens.Em;
       return (
         <em key={key} className="italic">
-          {renderInlineTokens(t.tokens)}
+          {renderInlineTokens(t.tokens, mentions)}
         </em>
       );
     }
@@ -254,7 +285,7 @@ function renderInlineToken(token: MarkdownToken, key: number): ReactNode {
       const t = token as Tokens.Del;
       return (
         <del key={key} className="line-through opacity-75">
-          {renderInlineTokens(t.tokens)}
+          {renderInlineTokens(t.tokens, mentions)}
         </del>
       );
     }
@@ -277,7 +308,10 @@ function renderInlineToken(token: MarkdownToken, key: number): ReactNode {
     case 'link': {
       const t = token as Tokens.Link;
       const safeHref = sanitizeLinkHref(t.href);
-      const label = t.tokens && t.tokens.length > 0 ? renderInlineTokens(t.tokens) : decodeBasicEntities(t.text);
+      const label =
+        t.tokens && t.tokens.length > 0
+          ? renderInlineTokens(t.tokens, mentions)
+          : decodeBasicEntities(t.text);
       if (!safeHref) {
         // Blocked unsafe link (e.g. javascript:): render as non-clickable text
         return (

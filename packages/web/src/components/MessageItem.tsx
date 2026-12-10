@@ -1,24 +1,53 @@
 import { useState } from 'react';
-import { AlertCircle, Check, Clock, Loader2, RotateCcw, X } from 'lucide-react';
-import type { BotStatus, Message } from '@crew/shared';
+import {
+  AlertCircle,
+  Check,
+  Clock,
+  CornerDownRight,
+  HelpCircle,
+  Loader2,
+  RotateCcw,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import type { Approval, Bot, BotStatus, Chat, Message } from '@crew/shared';
 import type { LocalPendingSend } from '../context/CrewContext.tsx';
-import { formatFullTime, getQueuedReason } from '../lib/format.ts';
+import { formatFullTime, getQueuedReason, parseApprovalReplyId } from '../lib/format.ts';
+import { segmentTextByMentions } from '../lib/mentions.ts';
+import { NeedCardView } from './NeedCardView.tsx';
 import { SafeMarkdown } from './SafeMarkdown.tsx';
 
 interface MessageItemProps {
   message: Message;
-  botName: string;
+  fallbackBotName: string;
   botStatus?: BotStatus;
+  bots: Record<string, Bot>;
+  chats: Record<string, Chat>;
+  approvals: Record<string, Approval>;
+  messagesById: Record<string, Message>;
+  isRoom: boolean;
   onRetryDeliveredFailed: (text: string) => void;
 }
 
 export function MessageItem({
   message,
-  botName,
+  fallbackBotName,
   botStatus,
+  bots,
+  chats,
+  approvals,
+  messagesById,
+  isRoom,
   onRetryDeliveredFailed,
 }: MessageItemProps) {
   const [confirmUnknownResend, setConfirmUnknownResend] = useState(false);
+
+  // Need decision card (both DM and Room)
+  if (message.type === 'need' && message.need) {
+    const askerId = message.from.id;
+    const askerName = (askerId ? bots[askerId]?.name : undefined) ?? askerId ?? fallbackBotName;
+    return <NeedCardView message={message} askerName={askerName} />;
+  }
 
   // System / Notice message
   if (message.type === 'notice' || message.from.kind === 'system') {
@@ -36,65 +65,137 @@ export function MessageItem({
 
   // User message
   if (message.from.kind === 'user') {
+    const approvalReplyId = parseApprovalReplyId(message.replyTo);
+    const isApprovalNote = approvalReplyId !== null;
+    const repliedNeedMsg =
+      !isApprovalNote && message.replyTo ? messagesById[message.replyTo] : undefined;
+    const isNeedAnswer = Boolean(!isApprovalNote && message.replyTo);
+
+    const approvalObj = approvalReplyId ? approvals[approvalReplyId] : undefined;
+    const approvalTargetId = message.noteTo ?? approvalObj?.botId;
+    const approvalTargetName = approvalTargetId
+      ? (bots[approvalTargetId]?.name ?? approvalTargetId)
+      : null;
+
+    const needAskerName = repliedNeedMsg?.from.id
+      ? (bots[repliedNeedMsg.from.id]?.name ?? repliedNeedMsg.from.id)
+      : null;
+
+    // In rooms, normal user messages have delivery === undefined (don't show delivery status).
+    // Approval notes in rooms DO carry delivery, and DM user messages DO carry delivery.
+    const showDelivery = message.delivery !== undefined;
     const isFailedOrUnknown = message.delivery === 'failed' || message.delivery === 'unknown';
+    const segments = segmentTextByMentions(message.text, message.mentions);
+
     return (
       <div className="flex flex-col items-end">
-        <div className="max-w-[85%] rounded-2xl rounded-br-md bg-indigo-600 px-3.5 py-2.5 text-sm leading-relaxed text-white shadow-sm sm:max-w-[75%]">
-          <p className="break-words whitespace-pre-wrap">{message.text}</p>
+        <div
+          className={`max-w-[85%] rounded-2xl rounded-br-md px-3.5 py-2.5 text-sm leading-relaxed shadow-sm sm:max-w-[75%] ${
+            isApprovalNote
+              ? 'border border-amber-300 bg-amber-50 text-amber-950'
+              : isNeedAnswer
+                ? 'border border-indigo-200 bg-indigo-50 text-indigo-950'
+                : 'bg-indigo-600 text-white'
+          }`}
+        >
+          {isApprovalNote ? (
+            <div className="mb-1.5 flex items-center gap-1 border-b border-amber-200/80 pb-1 text-[11px] font-semibold text-amber-800">
+              <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+              <span>
+                {approvalTargetName ? `对 ${approvalTargetName} 的审批说明` : '审批说明'}
+              </span>
+            </div>
+          ) : null}
+
+          {isNeedAnswer ? (
+            <div className="mb-1.5 border-b border-indigo-200/80 pb-1 text-[11px] text-indigo-700">
+              <div className="flex items-center gap-1 font-semibold">
+                <HelpCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{needAskerName ? `回答了 ${needAskerName} 的问题` : '回答了决策卡片'}</span>
+              </div>
+              {repliedNeedMsg?.need?.question ? (
+                <p className="mt-0.5 truncate text-[11px] text-indigo-600/80">
+                  「{repliedNeedMsg.need.question}」
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+
+          <p className="break-words whitespace-pre-wrap">
+            {segments.map((seg, idx) =>
+              seg.kind === 'mention' ? (
+                <span
+                  key={idx}
+                  className={
+                    isApprovalNote || isNeedAnswer
+                      ? 'rounded bg-indigo-200/70 px-1 py-0.5 font-semibold text-indigo-900'
+                      : 'rounded bg-white/20 px-1 py-0.5 font-semibold text-white'
+                  }
+                >
+                  {seg.text}
+                </span>
+              ) : (
+                <span key={idx}>{seg.text}</span>
+              ),
+            )}
+          </p>
         </div>
 
         <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 px-1 text-[11px]">
           <span className="text-slate-400 tabular-nums">{formatFullTime(message.ts)}</span>
-          {message.delivery === 'queued' ? (
+          {showDelivery && message.delivery === 'queued' ? (
             <span className="inline-flex items-center gap-1 font-medium text-amber-600">
               <Clock className="h-3 w-3" />
               <span>{getQueuedReason(botStatus)}</span>
             </span>
           ) : null}
-          {message.delivery === 'sending' ? (
+          {showDelivery && message.delivery === 'sending' ? (
             <span className="inline-flex items-center gap-1 text-slate-500">
               <Loader2 className="h-3 w-3 animate-spin" />
               <span>投递中…</span>
             </span>
           ) : null}
-          {message.delivery === 'delivered' ? (
+          {showDelivery && message.delivery === 'delivered' ? (
             <span className="inline-flex items-center gap-1 text-emerald-600">
               <Check className="h-3 w-3" />
               <span>已送入终端</span>
             </span>
           ) : null}
-          {isFailedOrUnknown ? (
+          {showDelivery && isFailedOrUnknown ? (
             <span className="inline-flex flex-wrap items-center justify-end gap-1.5 font-medium text-rose-600">
               <AlertCircle className="h-3 w-3 shrink-0" />
               <span>
                 {message.deliveryNote ||
                   (message.delivery === 'unknown' ? '投递结果未知，可能已送达' : '投递失败')}
               </span>
-              {message.delivery === 'unknown' ? (
-                !confirmUnknownResend ? (
+              {!isRoom || !isApprovalNote ? (
+                message.delivery === 'unknown' ? (
+                  !confirmUnknownResend ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmUnknownResend(true)}
+                      className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>再发一次</span>
+                    </button>
+                  ) : null
+                ) : (
                   <button
                     type="button"
-                    onClick={() => setConfirmUnknownResend(true)}
-                    className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800 hover:bg-amber-100"
+                    onClick={() => onRetryDeliveredFailed(message.text)}
+                    className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
                   >
                     <RotateCcw className="h-3 w-3" />
-                    <span>再发一次</span>
+                    <span>重试</span>
                   </button>
-                ) : null
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => onRetryDeliveredFailed(message.text)}
-                  className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
-                >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>重试</span>
-                </button>
-              )}
+                )
+              ) : null}
             </span>
           ) : null}
         </div>
-        {message.delivery === 'unknown' && confirmUnknownResend ? (
+
+        {showDelivery && message.delivery === 'unknown' && confirmUnknownResend ? (
           <div className="mt-1.5 flex flex-wrap items-center justify-end gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-1.5 text-[11px] text-amber-900">
             <span>这条可能已经送达，确定再发一次吗？</span>
             <button
@@ -121,14 +222,40 @@ export function MessageItem({
   }
 
   // Bot message (safe Markdown, zero raw HTML, zero action buttons)
+  const speakerId = message.from.id;
+  const speakerName = (speakerId ? bots[speakerId]?.name : undefined) ?? speakerId ?? fallbackBotName;
+  const isLate = Boolean(message.turn && !message.turn.current);
+  const redirectedRoomTitle = message.redirectedFrom
+    ? (chats[message.redirectedFrom]?.title ?? message.redirectedFrom)
+    : null;
+
   return (
     <div className="flex flex-col items-start">
       <div className="mb-1 flex items-center gap-1.5 px-1 text-[11px] text-slate-500">
-        <span className="font-medium text-slate-700">{botName}</span>
+        {isRoom ? (
+          <span className="inline-flex h-5 w-5 items-center justify-center rounded-md bg-slate-900 text-[10px] font-bold text-white">
+            {speakerName.slice(0, 2).toUpperCase()}
+          </span>
+        ) : null}
+        <span className="font-medium text-slate-700">{speakerName}</span>
         <span className="text-slate-400 tabular-nums">{formatFullTime(message.ts)}</span>
+        {isLate ? (
+          <span
+            title="这条消息来自之前的回合或迟到送达"
+            className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-400"
+          >
+            迟到
+          </span>
+        ) : null}
       </div>
       <div className="max-w-[92%] rounded-2xl rounded-tl-md border border-slate-200 bg-white px-4 py-3 text-sm text-slate-800 shadow-xs sm:max-w-[82%]">
-        <SafeMarkdown content={message.text} />
+        {redirectedRoomTitle ? (
+          <div className="mb-2 flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] text-slate-600">
+            <CornerDownRight className="h-3 w-3 shrink-0 text-slate-400" />
+            <span>原本发往群：{redirectedRoomTitle}</span>
+          </div>
+        ) : null}
+        <SafeMarkdown content={message.text} mentions={message.mentions} />
       </div>
     </div>
   );

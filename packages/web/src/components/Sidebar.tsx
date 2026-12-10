@@ -3,6 +3,7 @@ import {
   Plus,
   ShieldAlert,
   Terminal,
+  Users,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -10,6 +11,7 @@ import {
   formatBotStateLabel,
   formatMachineName,
   formatShortTime,
+  formatTurnPhase,
 } from '../lib/format.ts';
 import {
   selectPendingApprovalCount,
@@ -23,6 +25,7 @@ interface SidebarProps {
   onSelectChat: (chatId: string) => void;
   onSelectApprovals: () => void;
   onOpenCreateBot: () => void;
+  onOpenCreateRoom: () => void;
 }
 
 export function Sidebar({
@@ -30,6 +33,7 @@ export function Sidebar({
   onSelectChat,
   onSelectApprovals,
   onOpenCreateBot,
+  onOpenCreateRoom,
 }: SidebarProps) {
   const { store, connectionStatus, logout } = useCrew();
   const chats = selectSortedChats(store);
@@ -38,12 +42,12 @@ export function Sidebar({
   return (
     <aside className="flex h-full flex-col bg-white">
       {/* Top branding + actions */}
-      <header className="pt-safe flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-4 py-3 text-white">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-indigo-500 shadow-sm">
+      <header className="pt-safe flex shrink-0 items-center justify-between border-b border-slate-200 bg-slate-900 px-3.5 py-3 text-white">
+        <div className="flex items-center gap-2 min-w-0">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-sky-400 to-indigo-500 shadow-sm">
             <Terminal className="h-4 w-4 text-white" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-sm font-bold tracking-tight">Crew</h1>
             <div className="flex items-center gap-1 text-[10px] text-slate-300">
               {connectionStatus === 'connected' ? (
@@ -66,16 +70,26 @@ export function Sidebar({
           </div>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={onOpenCreateRoom}
+            title="新建群聊"
+            aria-label="新建群聊"
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-800 px-2 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-700"
+          >
+            <Users className="h-3.5 w-3.5" />
+            <span>建群</span>
+          </button>
           <button
             type="button"
             onClick={onOpenCreateBot}
             title="新建 Bot"
             aria-label="新建 Bot"
-            className="inline-flex items-center gap-1 rounded-lg bg-indigo-500 px-2.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400 active:bg-indigo-600"
+            className="inline-flex items-center gap-1 rounded-lg bg-indigo-500 px-2 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-400 active:bg-indigo-600"
           >
-            <Plus className="h-4 w-4" />
-            <span>新建</span>
+            <Plus className="h-3.5 w-3.5" />
+            <span>Bot</span>
           </button>
           <button
             type="button"
@@ -127,18 +141,124 @@ export function Sidebar({
         </button>
       </div>
 
-      {/* Chat list */}
+      {/* Mixed DM + Room chat list */}
       <div className="crew-scroll flex-1 overflow-y-auto">
         {chats.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-12 text-center">
-            <p className="text-sm font-medium text-slate-600">还没有 Bot 会话</p>
-            <p className="mt-1 text-xs text-slate-400">点击右上角「新建」创建一个 Bot 开始聊天</p>
+            <p className="text-sm font-medium text-slate-600">还没有会话</p>
+            <p className="mt-1 text-xs text-slate-400">点击右上角创建 Bot 或群聊开始对话</p>
           </div>
         ) : (
           <ul className="divide-y divide-slate-100">
             {chats.map((chat) => {
-              const bot = store.bots[chat.botId];
               const isSelected = selectedView.kind === 'chat' && selectedView.chatId === chat.id;
+
+              if (chat.kind === 'room') {
+                const visibleMembers = chat.members.slice(0, 3);
+                const extraCount = Math.max(0, chat.members.length - 3);
+                const currentSpeaker = chat.cycle?.current
+                  ? (store.bots[chat.cycle.current.botId]?.name ?? chat.cycle.current.botId)
+                  : null;
+                const currentPhase = chat.cycle?.current
+                  ? formatTurnPhase(chat.cycle.current.phase)
+                  : null;
+
+                return (
+                  <li key={chat.id}>
+                    <button
+                      type="button"
+                      onClick={() => onSelectChat(chat.id)}
+                      className={`flex w-full items-start gap-3 px-4 py-3 text-left transition ${
+                        isSelected ? 'bg-indigo-50/80' : 'hover:bg-slate-50 active:bg-slate-100'
+                      }`}
+                    >
+                      {/* Stacked member avatars (up to 3 + overflow number) */}
+                      <div className="mt-1 flex h-9 w-9 shrink-0 items-center justify-center">
+                        {visibleMembers.length === 0 ? (
+                          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-slate-200 text-slate-500">
+                            <Users className="h-4 w-4" />
+                          </div>
+                        ) : (
+                          <div className="relative flex h-9 w-9 items-center justify-center">
+                            <div className="flex -space-x-2">
+                              {visibleMembers.map((botId, idx) => {
+                                const m = store.bots[botId];
+                                const initials = (m?.name ?? botId).slice(0, 1).toUpperCase();
+                                const tones = ['bg-indigo-600', 'bg-sky-600', 'bg-slate-800'];
+                                return (
+                                  <span
+                                    key={botId}
+                                    className={`inline-flex h-6 w-6 items-center justify-center rounded-full border-2 border-white text-[10px] font-bold text-white ${tones[idx % tones.length]}`}
+                                  >
+                                    {initials}
+                                  </span>
+                                );
+                              })}
+                            </div>
+                            {extraCount > 0 ? (
+                              <span className="absolute -right-1 -bottom-0.5 rounded-full border border-white bg-slate-700 px-1 text-[9px] font-bold text-white tabular-nums">
+                                +{extraCount}
+                              </span>
+                            ) : null}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="shrink-0 rounded bg-indigo-100 px-1 py-0.5 text-[10px] font-semibold text-indigo-700">
+                              群
+                            </span>
+                            <span className="truncate text-sm font-semibold text-slate-900">
+                              {chat.title}
+                            </span>
+                            {chat.cycle === null && chat.pendingUserCount > 0 ? (
+                              <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                                待继续
+                              </span>
+                            ) : null}
+                          </div>
+                          {chat.lastMessage ? (
+                            <span className="shrink-0 text-[11px] text-slate-400 tabular-nums">
+                              {formatShortTime(chat.lastMessage.ts)}
+                            </span>
+                          ) : null}
+                        </div>
+
+                        <div className="mt-0.5 flex items-center justify-between gap-2">
+                          {currentSpeaker ? (
+                            <p className="truncate text-xs font-medium text-indigo-600">
+                              {currentSpeaker} · {currentPhase}
+                            </p>
+                          ) : (
+                            <p className="truncate text-xs text-slate-500">
+                              {chat.lastMessage ? (
+                                <>
+                                  {chat.lastMessage.fromKind === 'user' ? '你: ' : ''}
+                                  {chat.lastMessage.text}
+                                </>
+                              ) : chat.goal ? (
+                                chat.goal
+                              ) : (
+                                `${chat.members.length} 位成员`
+                              )}
+                            </p>
+                          )}
+                          {chat.unread > 0 ? (
+                            <span className="inline-flex min-w-5 shrink-0 items-center justify-center rounded-full bg-indigo-600 px-1.5 py-0.5 text-[10px] font-bold text-white tabular-nums">
+                              {chat.unread > 99 ? '99+' : chat.unread}
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                    </button>
+                  </li>
+                );
+              }
+
+              // DM chat item
+              const bot = store.bots[chat.botId];
               const isOffline = bot ? !bot.status.machineOnline : false;
               const isBlocked = bot?.status.state === 'blocked';
 

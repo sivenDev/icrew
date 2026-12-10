@@ -28,6 +28,8 @@ import { useCrew } from '../context/CrewContext.tsx';
 interface ApprovalCardProps {
   approval: Approval;
   showBotLink?: boolean;
+  /** Show bot name badge inside room chat so users know which bot is requesting approval */
+  showBotName?: boolean;
   onJumpToChat?: (chatId: string) => void;
   onOpenScreen?: (botId: string) => void;
   onDismiss?: () => void;
@@ -38,12 +40,14 @@ const DEFAULT_COMMAND_LINES = 6;
 export function ApprovalCard({
   approval,
   showBotLink = false,
+  showBotName = false,
   onJumpToChat,
   onOpenScreen,
   onDismiss,
 }: ApprovalCardProps) {
   const { store, resolveApproval } = useCrew();
   const bot = store.bots[approval.botId];
+  const targetChat = store.chats[approval.chatId];
 
   const [commandExpanded, setCommandExpanded] = useState(false);
   const [screenExpanded, setScreenExpanded] = useState(false);
@@ -102,14 +106,19 @@ export function ApprovalCard({
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-1.5 min-w-0">
           <KindBadge kind={approval.kind} />
-          {showBotLink && bot ? (
+          {showBotLink ? (
             <button
               type="button"
               onClick={() => onJumpToChat?.(approval.chatId)}
               className="truncate rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-700 hover:bg-slate-200"
             >
-              {bot.name}
+              {bot?.name ?? approval.botId}
+              {targetChat?.kind === 'room' ? ` · 群「${targetChat.title}」` : ''}
             </button>
+          ) : showBotName ? (
+            <span className="truncate rounded-md bg-slate-900 px-2 py-0.5 text-xs font-semibold text-white">
+              {bot?.name ?? approval.botId}
+            </span>
           ) : null}
           {approval.source ? (
             <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-700">

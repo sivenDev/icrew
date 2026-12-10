@@ -169,6 +169,10 @@ export class ChatStore {
     }
   }
 
+  hasBotMsg(chatId: string, botId: string, botMsgId: string): boolean {
+    return this.chats.get(chatId)?.byBotMsgId.has(`${botId}:${botMsgId}`) ?? false;
+  }
+
   has(chatId: string): boolean {
     return this.chats.has(chatId);
   }
@@ -358,7 +362,7 @@ export class ChatStore {
     chatId: string,
     text: string,
     clientId: string,
-    extra: { mentions?: string[]; replyTo?: string; delivery?: boolean | 'sending' } = {},
+    extra: { mentions?: string[]; replyTo?: string; noteTo?: string; delivery?: boolean | 'sending' } = {},
   ): Promise<AppendResult> {
     return this.mutex.run(chatId, async () => {
       const st = this.mustGet(chatId);
@@ -374,6 +378,7 @@ export class ChatStore {
         ...(deliver ? { delivery: deliver === 'sending' ? ('sending' as const) : ('queued' as const) } : {}),
         ...(extra.mentions?.length ? { mentions: extra.mentions } : {}),
         ...(extra.replyTo ? { replyTo: extra.replyTo } : {}),
+        ...(extra.noteTo ? { noteTo: extra.noteTo } : {}),
       });
       return { kind: 'created', message: m };
     });

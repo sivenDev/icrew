@@ -393,6 +393,7 @@ export class Crew {
 
   async discardPending(id: string): Promise<Chat> {
     this.mustRoom(id);
+    if ((this.chats.get(id) as { cycle?: unknown } | undefined)?.cycle) throw new CrewError('BOT_BUSY', '讨论进行中，先停止讨论再跳过待处理的消息');
     const pending = this.chats.pendingRequests(id);
     const last = this.chats.messages(id).at(-1);
     if (pending.length && last) {
@@ -486,8 +487,12 @@ export class Crew {
   async resolveApproval(id: string, optionId: string, note: string | undefined): Promise<Approval> {
     const pre = this.approvals.get(id);
     const control = !!pre && !!note?.trim() && (this.chats.isRoom(pre.chatId) || this.controlApprovals.has(id));
-    if (!control) return this.resolvePlain(id, optionId, note);
-    return this.resolveWithNote(pre, optionId, note!);
+    try {
+      if (!control) return await this.resolvePlain(id, optionId, note);
+      return await this.resolveWithNote(pre, optionId, note!);
+    } finally {
+      if (this.approvals.get(id)?.state !== 'pending') this.controlApprovals.delete(id);
+    }
   }
 
   private async resolvePlain(id: string, optionId: string, note: string | undefined): Promise<Approval> {
@@ -537,7 +542,7 @@ export class Crew {
     const b = this.bots.get(a.botId);
     const rt = this.rt.get(a.botId);
     if (!b || !rt || !this.chats.has(a.chatId)) return;
-    const added = await this.chats.appendUser(a.chatId, note, `note-${a.id}`, { replyTo: `approval:${a.id}`, delivery: 'sending' });
+    const added = await this.chats.appendUser(a.chatId, note, `note-${a.id}`, { replyTo: `approval:${a.id}`, noteTo: a.botId, delivery: 'sending' });
     if (added.kind !== 'created') return;
     const msg = added.message;
     if (rt.terminal !== terminal || rt.phase === 'stopped') {
@@ -546,7 +551,10 @@ export class Crew {
       return;
     }
     // 回合标记不变：附言之后 bot 在群里说的话仍算这个回合
+    const hadOcc = rt.occ?.terminal === terminal;
     const occ = this.occupy(a.botId, rt, terminal, rt.turn);
+    // 按键可能已经让 turn 前进（被拒绝的那次执行结束了）：基线跟上，附言送达结果未知时也不会被当成已结束
+    occ.baseline = Math.max(occ.baseline, rt.turn);
     await this.persistLastSend(a.botId, occ);
     try {
       const sent = await this.d.hc.send(terminal, approvalNotePrompt(b, a.chatId, a.title, note));
@@ -556,6 +564,7 @@ export class Crew {
     } catch (e) {
       const kind = e instanceof HcError ? e.kind : 'error';
       const definite = ['blocked', 'unavailable', 'status_mismatch', 'finished', 'not_found'].includes(kind);
+      if (definite && !hadOcc && rt.occ === occ) this.releaseOcc(a.botId, 'quiet');
       await this.chats.update(a.chatId, msg.id, {
         delivery: definite ? 'failed' : 'unknown',
         deliveryNote: definite ? `说明没有送出（${kind}）` : `说明是否送达未知（${kind}），没有自动重发`,
@@ -695,7 +704,8 @@ export class Crew {
     if (!b || !rt) return false;
     if (!rt.ready || rt.phase !== 'running' || !rt.terminal) return false;
     if (b.machine && !this.machines.get(b.machine)?.online) return false;
-    if (!rt.status || rt.status.state === 'blocked') return false;
+    // status 为 null 也能发：回合结束后常见（docs/design.md 10.5，不看瞬时 status）
+    if (rt.status?.state === 'blocked') return false;
     return true;
   }
 
@@ -757,6 +767,7 @@ export class Crew {
     const rt = this.runtime(id);
     const term = rt.terminal!;
     await this.chats.update(chatId, next.id, { delivery: 'sending' });
+    const hadOcc = rt.occ?.terminal === term;
     const occ = this.occupy(id, rt, term, rt.turn);
     await this.persistLastSend(id, occ);
     let outcome: { delivery: 'delivered' | 'queued' | 'failed' | 'unknown'; note?: string };
@@ -768,12 +779,12 @@ export class Crew {
       outcome = { delivery: 'delivered' };
     } catch (e) {
       kind = e instanceof HcError ? e.kind : 'error';
-      if (kind === 'blocked' || kind === 'unavailable' || kind === 'status_mismatch' || kind === 'timeout') outcome = { delivery: 'queued' };
+      if (kind === 'blocked' || kind === 'unavailable' || kind === 'status_mismatch') outcome = { delivery: 'queued' };
       else if (kind === 'finished' || kind === 'not_found') outcome = { delivery: 'failed', note: '终端已结束，请重新启动 bot 后重发' };
-      // 连接断了等情况：结果未知，不重发
+      // 连接断了、请求超时（hc 自己没有 timeout 错误，超时是我们这边等不到回应）：结果未知，不重发
       else outcome = { delivery: 'unknown', note: `投递结果未知（${kind}），没有自动重发` };
-      // 明确没送进去：这次发送不算占用
-      if ((outcome.delivery === 'queued' || outcome.delivery === 'failed') && rt.occ === occ && kind !== 'timeout') this.releaseOcc(id, 'quiet');
+      // 明确没送进去：这次发送不算占用；占用是前一条消息留下的就不动
+      if ((outcome.delivery === 'queued' || outcome.delivery === 'failed') && !hadOcc && rt.occ === occ) this.releaseOcc(id, 'quiet');
     }
     // 送的这段时间里 bot 可能被删除（会话已归档）
     if (!this.chats.has(chatId)) return;
@@ -832,6 +843,9 @@ export class Crew {
     const o = rt?.occ;
     if (!rt || !o) return;
     if (rt.phase === 'stopped' || rt.terminal !== o.terminal) return this.releaseOcc(id, 'gone');
+    // 机器断线：回合算失败（docs/design.md 10.9）；还不知道机器状态（刚启动）时不算
+    const machine = this.bots.get(id)?.machine;
+    if (machine && this.machines.get(machine)?.online === false) return this.releaseOcc(id, 'gone');
     if (o.awaitingNote) return;
     const st = rt.status?.state;
     const busy = st === 'working' || st === 'blocked';
@@ -841,7 +855,8 @@ export class Crew {
       return;
     }
     if (o.quietSince === null) o.quietSince = Date.now();
-    else if (Date.now() - o.quietSince >= this.t.quietMs && rt.turn <= o.baseline) this.releaseOcc(id, 'quiet');
+    // 兜底：事件流在线、连续 quietMs 不忙就放开（turn 已前进但 turnState 残留也靠它解开）
+    else if (Date.now() - o.quietSince >= this.t.quietMs) this.releaseOcc(id, rt.turn > o.baseline ? 'turn' : 'quiet');
   }
 
   private occTick(): void {
@@ -1077,7 +1092,8 @@ export class Crew {
     if (meta && meta.members.includes(id)) {
       if (p.type === 'pass') return 'done';
       const cls = this.rooms.classify(p.chat, id, p.turn);
-      if (cls.overCap) {
+      // 已经入库过的（上次删文件失败又读到）走去重，不算超上限
+      if (cls.overCap && !this.chats.hasBotMsg(p.chat, id, botMsgId)) {
         await this.d.ops.reject(b.machine, full).catch(() => rt.stuckFiles.add(f));
         if (this.rooms.noteOverCap(p.chat)) await this.chats.appendNotice(p.chat, `${b.name} 这个回合发言太多，之后的消息已移到 rejected/。`).catch(() => {});
         return 'handled';
@@ -1272,7 +1288,11 @@ export class Crew {
         this.d.emit({ type: 'machine.upsert', machine: this.machines.get(m.name)! });
         if (prev && m.online) cameBack.push(m.name);
         if (!prev && m.online) firstSeen.push(m.name);
-        for (const b of this.bots.all()) if (b.machine === m.name) this.emitBot(b.id);
+        for (const b of this.bots.all())
+          if (b.machine === m.name) {
+            this.emitBot(b.id);
+            this.checkOcc(b.id);
+          }
       }
     }
     // Server 启动后第一次看到在线：对账由事件快照负责，这里只补清理已删除 bot 的 outbox
@@ -1307,6 +1327,8 @@ export class Crew {
 
   private applyTerminal(id: string, t: HcTerminal): void {
     const rt = this.runtime(id);
+    // 换了终端，或快照里的 turn 跳过了我们没收到的 turn 事件：上一个 turn 事件带的状态作废
+    if (rt.terminal !== t.address || t.turn !== rt.turn) rt.turnState = null;
     rt.terminal = t.address;
     rt.status = t.status;
     rt.statusMs = t.statusMs;
@@ -1320,13 +1342,15 @@ export class Crew {
   private adopt(id: string, t: HcTerminal): void {
     const rt = this.runtime(id);
     const b = this.bots.get(id);
-    this.applyTerminal(id, t);
+    // 先进入 running，applyTerminal 里的 working 定时拉取才会启动
     rt.phase = 'running';
     rt.ready = true;
+    this.applyTerminal(id, t);
     // 重启前发过东西、或者无法确认空闲：先算占用（docs/design.md 10.5）
     const last = b?.lastSend && b.lastSend.terminal === t.address ? b.lastSend : null;
     if (!rt.occ && (last || !t.status || t.status.state === 'working' || t.status.state === 'blocked')) {
       this.occupy(id, rt, t.address, last ? last.baseline : t.turn);
+      this.checkOcc(id);
     }
     void this.syncApprovals(id, t);
     this.emitBot(id);
@@ -1362,6 +1386,7 @@ export class Crew {
     rt.phase = 'stopped';
     rt.ready = false;
     rt.status = null;
+    rt.turnState = null;
     if (rt.workingTimer) {
       clearInterval(rt.workingTimer);
       rt.workingTimer = null;

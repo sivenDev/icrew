@@ -1,4 +1,5 @@
 import type {
+  AnswerNeedResponse,
   Approval,
   Bot,
   Chat,
@@ -307,11 +308,34 @@ export function applyReconnectRecovery(
   return next;
 }
 
-/** Select sorted chat list: by lastMessage.ts desc, fallback to bot createdAt desc, then title. */
+/**
+ * Immediately merge `{ answer, need }` returned by POST /api/chats/:id/needs/:messageId/answer
+ * into the loaded message window by `rev` (without advancing syncRev, which only HTTP /messages & /sync advance).
+ */
+export function applyNeedAnswerResponse(
+  state: CrewStoreState,
+  chatId: string,
+  res: AnswerNeedResponse,
+): CrewStoreState {
+  const existing = state.messagesByChat[chatId];
+  if (!existing || !existing.loaded) return state;
+  let nextChat = upsertMessageInWindow(existing, res.need);
+  nextChat = upsertMessageInWindow(nextChat, res.answer);
+  if (nextChat === existing) return state;
+  return {
+    ...state,
+    messagesByChat: {
+      ...state.messagesByChat,
+      [chatId]: nextChat,
+    },
+  };
+}
+
+/** Select sorted chat list: DM & Room mixed, by lastMessage.ts desc, fallback to bot createdAt desc, then title. */
 export function selectSortedChats(state: CrewStoreState): Chat[] {
   return Object.values(state.chats).sort((a, b) => {
-    const tsA = a.lastMessage?.ts ?? state.bots[a.botId]?.createdAt ?? '';
-    const tsB = b.lastMessage?.ts ?? state.bots[b.botId]?.createdAt ?? '';
+    const tsA = a.lastMessage?.ts ?? (a.kind === 'dm' ? state.bots[a.botId]?.createdAt : undefined) ?? '';
+    const tsB = b.lastMessage?.ts ?? (b.kind === 'dm' ? state.bots[b.botId]?.createdAt : undefined) ?? '';
     if (tsA !== tsB) return tsB.localeCompare(tsA);
     return a.title.localeCompare(b.title);
   });

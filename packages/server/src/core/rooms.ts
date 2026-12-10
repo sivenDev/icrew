@@ -240,7 +240,7 @@ export class RoomRunner {
     }
     const size = requests.reduce((n, m) => n + m.text.length, 0);
     if (size > REQUESTS_CHARS) {
-      void this.host.notice(roomId, `待处理的消息太长（${size} 字），请精简后重发，或点「不处理这些消息」。`);
+      void this.host.notice(roomId, `待处理的消息太长（${size} 字）。先点「不处理这些消息」，再精简后重发。`);
       return;
     }
     const run = this.run(roomId);
@@ -361,7 +361,9 @@ export class RoomRunner {
       let ms: string[] = [];
       if (m.from.kind === 'user') {
         if (isControlMessage(m, meta.members, askerOf)) continue;
-        ms = m.mentions ?? [];
+        // 回答决策卡片：提问的 bot 视为被 @、排在前面（重启后「继续讨论」也成立，docs/design.md 10.7）
+        const asker = m.replyTo ? askerOf(m.replyTo) : undefined;
+        ms = asker ? [asker, ...(m.mentions ?? [])] : (m.mentions ?? []);
       } else if (m.from.kind === 'bot' && m.turn?.current) {
         ms = m.mentions ?? [];
       }
@@ -442,6 +444,9 @@ export class RoomRunner {
         return { result: 'failed' };
       }
       markerSet = true;
+      // 写标记期间群可能被删、成员被移出、bot 被删
+      if (!this.alive(roomId, gen) || cycle.state !== 'running') return { result: null };
+      if (!this.host.bot(botId) || !(this.host.chats.roomMeta(roomId)?.members ?? []).includes(botId)) return { result: null };
       run.active = { botId, cycleId: cycle.id, turnId, count: 0, needs: 0, capNotified: false };
       if (!ctx.dispatched) await this.host.chats.setInflight(roomId, { cycleId: cycle.id, throughSeq: ctx.throughSeq, botId });
       setPhase('sending');
@@ -469,7 +474,13 @@ export class RoomRunner {
       const flushed = await this.host.flushOutbox(botId);
       const count = run.active?.turnId === turnId ? run.active.count : 0;
       const needs = run.active?.turnId === turnId ? run.active.needs : 0;
-      if (!flushed) {
+      // 按安静结束的回合里 bot 发了言：说明提示确实送到了，水位照样推进
+      if (count > 0 && !ctx.dispatched) {
+        ctx.dispatched = true;
+        await this.host.chats.markDispatched(roomId, ctx.throughSeq);
+      }
+      // 终端没了 / 机器断线时拉不到是意料之中：按失败跳过它，讨论继续（docs/design.md 10.9）
+      if (!flushed && end !== 'gone') {
         await this.host.notice(roomId, `拉取 ${name} 的消息失败，讨论暂停。`);
         return { result: count > 0 ? 'spoke' : 'failed', endCycle: '拉取消息失败' };
       }

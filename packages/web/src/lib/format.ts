@@ -1,4 +1,4 @@
-import type { ApprovalKind, ApprovalState, Bot, BotState, BotStatus } from '@crew/shared';
+import type { ApprovalKind, ApprovalState, Bot, BotState, BotStatus, TurnPhase, TurnResult } from '@crew/shared';
 
 export const BOT_ID_REGEX = /^[a-z0-9][a-z0-9-]{0,26}$/;
 
@@ -146,4 +146,59 @@ export function shouldSubmitOnEnter(opts: {
   isCoarsePointer: boolean;
 }): boolean {
   return opts.key === 'Enter' && !opts.shiftKey && !opts.isComposing && !opts.isCoarsePointer;
+}
+
+export function formatTurnPhase(phase: TurnPhase, waitUntil?: string, nowMs = Date.now()): string {
+  switch (phase) {
+    case 'waiting': {
+      if (waitUntil) {
+        const remainSec = Math.max(0, Math.ceil((Date.parse(waitUntil) - nowMs) / 1000));
+        if (Number.isFinite(remainSec) && remainSec > 0) {
+          const min = Math.floor(remainSec / 60);
+          const sec = remainSec % 60;
+          return min > 0 ? `等待中（剩 ${min}分${String(sec).padStart(2, '0')}秒）` : `等待中（剩 ${sec}秒）`;
+        }
+      }
+      return '等待中';
+    }
+    case 'sending':
+      return '发送中';
+    case 'working':
+      return '思考中';
+    case 'blocked':
+      return '等审批';
+    case 'collecting':
+      return '整理中';
+  }
+}
+
+/** Label for recent (<30s) member turn result badge in room member strip. */
+export function formatTurnResultBadge(result: TurnResult): string | null {
+  switch (result) {
+    case 'passed':
+      return '跳过';
+    case 'busy':
+      return '忙';
+    case 'failed':
+      return '失败';
+    case 'timeout':
+      return '超时';
+    case 'unknown':
+      return '未知';
+    case 'spoke':
+      return null;
+  }
+}
+
+export function isRecentTimestamp(iso: string, nowMs = Date.now(), windowMs = 30_000): boolean {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return false;
+  const diff = nowMs - ts;
+  return diff >= -5000 && diff <= windowMs;
+}
+
+export function parseApprovalReplyId(replyTo?: string): string | null {
+  if (!replyTo || !replyTo.startsWith('approval:')) return null;
+  const id = replyTo.slice('approval:'.length);
+  return id.length > 0 ? id : null;
 }

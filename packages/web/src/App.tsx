@@ -5,6 +5,7 @@ import { selectPendingApprovalCount, selectSortedChats } from './lib/store.ts';
 import { ApprovalInbox } from './components/ApprovalInbox.tsx';
 import { ChatView } from './components/ChatView.tsx';
 import { CreateBotModal } from './components/CreateBotModal.tsx';
+import { CreateRoomModal } from './components/CreateRoomModal.tsx';
 import { LoginView } from './components/LoginView.tsx';
 import { ScreenDrawer } from './components/ScreenDrawer.tsx';
 import { Sidebar } from './components/Sidebar.tsx';
@@ -18,6 +19,7 @@ function WorkspaceShell() {
   const { authStatus, store, setActiveChatId } = useCrew();
   const [view, setView] = useState<ActiveView>({ kind: 'empty' });
   const [showCreateBot, setShowCreateBot] = useState(false);
+  const [showCreateRoom, setShowCreateRoom] = useState(false);
   const [screenBotId, setScreenBotId] = useState<string | null>(null);
 
   const selectChat = useCallback(
@@ -83,6 +85,7 @@ function WorkspaceShell() {
           onSelectChat={selectChat}
           onSelectApprovals={selectApprovals}
           onOpenCreateBot={() => setShowCreateBot(true)}
+          onOpenCreateRoom={() => setShowCreateRoom(true)}
         />
       </div>
 
@@ -99,7 +102,7 @@ function WorkspaceShell() {
             onBack={selectEmpty}
             onOpenScreen={(botId) => setScreenBotId(botId)}
             onOpenApprovals={selectApprovals}
-            onBotDeleted={selectEmpty}
+            onChatDeleted={selectEmpty}
           />
         ) : view.kind === 'approvals' ? (
           <ApprovalInbox
@@ -112,11 +115,11 @@ function WorkspaceShell() {
             <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-white text-indigo-600 shadow-xs ring-1 ring-slate-200">
               <MessageSquare className="h-7 w-7" />
             </div>
-            <h2 className="text-base font-semibold text-slate-800">选择一个 Bot 开始对话</h2>
+            <h2 className="text-base font-semibold text-slate-800">选择一个会话开始对话</h2>
             <p className="mt-1 max-w-xs text-xs leading-relaxed text-slate-500">
               {sortedChats.length > 0
-                ? '从左侧列表选择一个会话，或查看审批收件箱处理待确认请求。'
-                : '点击左侧「新建」创建一个 Bot。'}
+                ? '从左侧列表选择 Bot 单聊或群聊，或查看审批收件箱处理待确认请求。'
+                : '点击左侧按钮新建 Bot 或群聊。'}
             </p>
             {pendingCount > 0 ? (
               <button
@@ -138,6 +141,16 @@ function WorkspaceShell() {
           onCreated={(chatId) => {
             setShowCreateBot(false);
             selectChat(chatId);
+          }}
+        />
+      ) : null}
+
+      {showCreateRoom ? (
+        <CreateRoomModal
+          onClose={() => setShowCreateRoom(false)}
+          onCreated={(roomId) => {
+            setShowCreateRoom(false);
+            selectChat(roomId);
           }}
         />
       ) : null}

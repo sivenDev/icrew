@@ -9,11 +9,16 @@ import {
   type ReactNode,
 } from 'react';
 import type {
+  AnswerNeedRequest,
+  AnswerNeedResponse,
   Approval,
   Bot,
   CreateBotRequest,
+  CreateRoomRequest,
   ResolveApprovalRequest,
+  RoomChat,
   UpdateBotRequest,
+  UpdateRoomRequest,
 } from '@crew/shared';
 import { ApiRequestError, api, setUnauthorizedHandler } from '../lib/api.ts';
 import { extractLoginFragmentToken } from '../lib/format.ts';
@@ -21,6 +26,7 @@ import { CrewSseClient, type ConnectionStatus } from '../lib/sse.ts';
 import {
   applyMessagesPage,
   applyMessagesSync,
+  applyNeedAnswerResponse,
   applyReconnectRecovery,
   applyServerEvent,
   createInitialStoreState,
@@ -67,6 +73,13 @@ interface CrewContextValue {
   stopBot: (id: string) => Promise<Bot>;
   interruptBot: (id: string) => Promise<void>;
   deleteBot: (id: string) => Promise<void>;
+  createRoom: (req: CreateRoomRequest) => Promise<RoomChat>;
+  updateRoom: (id: string, req: UpdateRoomRequest) => Promise<RoomChat>;
+  deleteRoom: (id: string) => Promise<void>;
+  stopRoom: (id: string) => Promise<RoomChat>;
+  continueRoom: (id: string) => Promise<RoomChat>;
+  discardRoomPending: (id: string) => Promise<RoomChat>;
+  answerNeed: (chatId: string, messageId: string, req: AnswerNeedRequest) => Promise<AnswerNeedResponse>;
 }
 
 const CrewContext = createContext<CrewContextValue | null>(null);
@@ -509,6 +522,97 @@ export function CrewProvider({ children }: { children: ReactNode }) {
     [setActiveChatId],
   );
 
+  const createRoom = useCallback(async (req: CreateRoomRequest): Promise<RoomChat> => {
+    const room = await api.createRoom(req);
+    setStore((prev) => ({
+      ...prev,
+      chats: mergeEntityByVer(prev.chats, room.id, room),
+    }));
+    return room;
+  }, []);
+
+  const updateRoom = useCallback(async (id: string, req: UpdateRoomRequest): Promise<RoomChat> => {
+    const room = await api.updateRoom(id, req);
+    setStore((prev) => ({
+      ...prev,
+      chats: mergeEntityByVer(prev.chats, room.id, room),
+    }));
+    return room;
+  }, []);
+
+  const deleteRoom = useCallback(
+    async (id: string): Promise<void> => {
+      await api.deleteRoom(id);
+      setStore((prev) => applyServerEvent(prev, { type: 'chat.removed', chatId: id }));
+      if (activeChatIdRef.current === id) {
+        setActiveChatId(null);
+      }
+    },
+    [setActiveChatId],
+  );
+
+  const stopRoom = useCallback(async (id: string): Promise<RoomChat> => {
+    const room = await api.stopRoom(id);
+    setStore((prev) => ({
+      ...prev,
+      chats: mergeEntityByVer(prev.chats, room.id, room),
+    }));
+    return room;
+  }, []);
+
+  const continueRoom = useCallback(async (id: string): Promise<RoomChat> => {
+    const room = await api.continueRoom(id);
+    setStore((prev) => ({
+      ...prev,
+      chats: mergeEntityByVer(prev.chats, room.id, room),
+    }));
+    return room;
+  }, []);
+
+  const discardRoomPending = useCallback(async (id: string): Promise<RoomChat> => {
+    const room = await api.discardRoomPending(id);
+    setStore((prev) => ({
+      ...prev,
+      chats: mergeEntityByVer(prev.chats, room.id, room),
+    }));
+    return room;
+  }, []);
+
+  const answerNeed = useCallback(
+    async (chatId: string, messageId: string, req: AnswerNeedRequest): Promise<AnswerNeedResponse> => {
+      try {
+        const res = await api.answerNeed(chatId, messageId, req);
+        setStore((prev) => applyNeedAnswerResponse(prev, chatId, res));
+        return res;
+      } catch (err) {
+        if (err instanceof ApiRequestError && err.status === 409 && err.code === 'APPROVAL_STALE') {
+          // Refresh this chat's messages so the answered need card updates immediately
+          const current = storeRef.current.messagesByChat[chatId];
+          if (current?.loaded) {
+            void api
+              .syncChatMessages(chatId, current.syncRev)
+              .then((sync) => {
+                setStore((prev) => {
+                  const cur = prev.messagesByChat[chatId];
+                  if (!cur || !cur.loaded) return prev;
+                  return {
+                    ...prev,
+                    messagesByChat: {
+                      ...prev.messagesByChat,
+                      [chatId]: applyMessagesSync(cur, sync),
+                    },
+                  };
+                });
+              })
+              .catch(() => {});
+          }
+        }
+        throw err;
+      }
+    },
+    [],
+  );
+
   const value = useMemo<CrewContextValue>(
     () => ({
       authStatus,
@@ -536,6 +640,13 @@ export function CrewProvider({ children }: { children: ReactNode }) {
       stopBot,
       interruptBot,
       deleteBot,
+      createRoom,
+      updateRoom,
+      deleteRoom,
+      stopRoom,
+      continueRoom,
+      discardRoomPending,
+      answerNeed,
     }),
     [
       authStatus,
@@ -563,6 +674,13 @@ export function CrewProvider({ children }: { children: ReactNode }) {
       stopBot,
       interruptBot,
       deleteBot,
+      createRoom,
+      updateRoom,
+      deleteRoom,
+      stopRoom,
+      continueRoom,
+      discardRoomPending,
+      answerNeed,
     ],
   );
 

@@ -9,7 +9,8 @@ import { Crew, CrewError } from '../src/core/crew.ts';
 import { parseOutboxFile } from '../src/core/outbox.ts';
 import { encLine } from '../src/core/prompts.ts';
 import { parseMentions } from '../src/core/rooms.ts';
-import { FakeHerdr, FakeMachineOps, type FakeTurnAction, type FakeTurnContext } from '../src/herdr/fake.ts';
+import { FAKE_REMOTE, FakeHerdr, FakeMachineOps, type FakeTurnAction, type FakeTurnContext } from '../src/herdr/fake.ts';
+import { HcError } from '../src/herdr/types.ts';
 
 interface Env {
   home: string;
@@ -220,109 +221,6 @@ describe('讨论算法', () => {
     await say(e, r, '大家看看');
     await idle(e, r);
     expect(notices(e, r).some((t) => t.includes('A 忙，消息已暂存'))).toBe(true);
-    expect(botMsgs(e, r).map((m) => m.from.id)).toEqual(['b', 'a']);
-  });
-
-  it('bot 新 @ 的成员下一轮发言；bot 的 @全体 不算', async () => {
-    const e = await setup();
-    await bots(e, 'a', 'b', 'c');
-    const r = await room(e, ['a', 'b', 'c']);
-    script(e, (x) => {
-      if (x.bot === 'a' && x.round === 1) return [{ say: '方案是 X，@c 你看看；@全体 也看看' }];
-      if (x.bot === 'c') return [{ say: 'X 可以' }];
-      return [{ pass: true }];
-    });
-    await say(e, r, '@a 提方案');
-    await idle(e, r);
-    expect(botMsgs(e, r).map((m) => m.from.id)).toEqual(['a', 'c']);
-    expect(botMsgs(e, r)[0]!.mentions).toEqual(['c']);
-    expect(turnPrompts(e, 'b')).toHaveLength(0);
-    expect(turnPrompts(e, 'c')[0]).toContain('round="2"');
-  });
-
-  it('用户的 @全体 展开为全体成员', async () => {
-    const e = await setup();
-    await bots(e, 'a', 'b');
-    const r = await room(e, ['a', 'b']);
-    const m = await say(e, r, '@all 各说一句');
-    expect(m.message.mentions).toEqual(['a', 'b']);
-    expect(m.message.delivery).toBeUndefined();
-    await idle(e, r);
-    expect(botMsgs(e, r)).toHaveLength(2);
-  });
-
-  it('最多 3 轮；说过的人要在说完之后被新 @ 才再轮到', async () => {
-    const e = await setup();
-    await bots(e, 'a', 'b');
-    const r = await room(e, ['a', 'b']);
-    // 两人每次都 @ 对方：第 1 轮 a、b；第 2 轮只有 a（b 说完之后 @ 了 a）；第 3 轮 b；然后停
-    script(e, (x) => [{ say: x.bot === 'a' ? `@b 第${x.round}轮` : `@a 第${x.round}轮` }]);
-    await say(e, r, '@a @b 讨论');
-    await idle(e, r);
-    expect(botMsgs(e, r).map((m) => m.text)).toEqual(['@b 第1轮', '@a 第1轮', '@b 第2轮', '@a 第3轮']);
-    expect([...turnPrompts(e, 'a'), ...turnPrompts(e, 'b')].some((p) => p.includes('round="4"'))).toBe(false);
-  });
-
-  it('一轮里没人发言就提前结束', async () => {
-    const e = await setup();
-    await bots(e, 'a', 'b');
-    const r = await room(e, ['a', 'b']);
-    script(e, (x) => (x.bot === 'a' ? [{ pass: true }] : [{ say: '@a 你呢' }]));
-    await say(e, r, '@a 先说');
-    await idle(e, r);
-    // 第 1 轮只有 a，pass → 没人发言 → 结束；b 没被叫到
-    expect(turnPrompts(e, 'b')).toHaveLength(0);
-    expect(roomOf(e, r).pendingUserCount).toBe(0);
-  });
-
-  it('10 条是派发上限：达到后不再派新回合', async () => {
-    const e = await setup();
-    await bots(e, 'a', 'b', 'c', 'd');
-    const r = await room(e, ['a', 'b', 'c', 'd']);
-    script(e, (x) => [{ say: `${x.bot}-1` }, { say: `${x.bot}-2` }, { say: `${x.bot}-3 @a @b @c @d` }]);
-    await say(e, r, '开始');
-    await idle(e, r);
-    // 4 人 × 3 条 = 12：第 4 个人说完时超过 10，之后不再派
-    expect(botMsgs(e, r).length).toBe(12);
-    expect(notices(e, r).at(-1)).toContain('上限');
-  });
-
-  it('忙的成员被跳过；之后空了在下一轮补上', async () => {
-    const e = await setup({ hc: new FakeHerdr({ workMs: 300, bootMs: 10 }) });
-    await bots(e, 'a', 'b');
-    const r = await room(e, ['a', 'b']);
-    script(e, (x) => [{ say: `${x.bot} 说` }]);
-    // a 正在处理 DM
-    await e.crew.sendUserMessage('dm-a', '先干点别的', 'dm1');
-    await until(() => e.crew.getBot('a').status.state === 'working');
-    await say(e, r, '大家看看');
-    await idle(e, r);
-    expect(notices(e, r).some((t) => t.includes('A 忙，消息已暂存'))).toBe(true);
-    console.log(
-      JSON.stringify(
-        msgs(e, r).map((m) => `${m.from.kind}:${m.from.id ?? ''}:${m.text.slice(0, 60)}`),
-        null,
-        1,
-      ),
-    );
-    console.log(
-      JSON.stringify(
-        e.events
-          .filter((x) => x.type === 'chat.upsert' && x.chat.id === r)
-          .map((x) =>
-            JSON.stringify(
-              (x as any).chat.cycle && {
-                r: (x as any).chat.cycle.round,
-                q: (x as any).chat.cycle.queue,
-                c: (x as any).chat.cycle.current,
-                res: (x as any).chat.cycle.results,
-              },
-            ),
-          ),
-        null,
-        1,
-      ),
-    );
     expect(botMsgs(e, r).map((m) => m.from.id)).toEqual(['b', 'a']);
     expect(turnPrompts(e, 'a')[0]).toContain('round="2"');
   });
@@ -670,6 +568,7 @@ describe('边界', () => {
     const no = card.options.find((o) => o.allowsNote)!;
     await e.crew.resolveApproval(card.id, no.id, '别删，先备份');
     const noteMsg = await until(() => msgs(e, r).find((m) => m.replyTo === `approval:${card.id}`));
+    expect(noteMsg.noteTo).toBe('a');
     expect(noteMsg.from.kind).toBe('user');
     await until(() => e.crew.chats.message(r, noteMsg.id)!.delivery === 'delivered');
     expect(e.hc.sent.some((s) => s.text.includes('kind="approval-note"') && s.text.includes('别删，先备份'))).toBe(true);
@@ -748,3 +647,124 @@ describe('边界', () => {
 
 // 让未使用的类型导入不报错
 export type { Message, CrewError };
+
+describe('FakeHerdr 默认群回合', () => {
+  it('历史里的旧 /need 不再触发决策卡片', async () => {
+    const e = await setup();
+    await bots(e, 'a');
+    const r = await room(e, ['a']);
+    script(e, () => null);
+    await say(e, r, '/need 定一下');
+    await until(() => msgs(e, r).some((m) => m.type === 'need'));
+    await idle(e, r);
+    await say(e, r, '普通消息');
+    await until(() => botMsgs(e, r).some((m) => m.type === 'text'));
+    expect(msgs(e, r).filter((m) => m.type === 'need')).toHaveLength(1);
+  });
+});
+
+describe('交叉评审修复（agy）', () => {
+  it('回合结束后 status 变成 null：DM 照常投递，群回合照常进行', async () => {
+    const e = await setup({ hc: new FakeHerdr({ workMs: 40, bootMs: 10, nullAfterTurn: true }) });
+    await bots(e, 'a');
+    await e.crew.sendUserMessage('dm-a', '第一条', 'n1');
+    await until(() => msgs(e, 'dm-a').some((m) => m.text.includes('收到：第一条')));
+    await until(() => e.hc.terminal(e.crew.getBot('a').terminal!).status === null && e.crew.getBot('a').status.state === 'idle');
+    await e.crew.sendUserMessage('dm-a', '第二条', 'n2');
+    await until(() => msgs(e, 'dm-a').some((m) => m.text.includes('收到：第二条')));
+    const r = await room(e, ['a']);
+    await say(e, r, '群里');
+    await idle(e, r);
+    expect(botMsgs(e, r)).toHaveLength(1);
+  });
+
+  it('send 超时：结果未知，不自动重发', async () => {
+    const e = await setup();
+    await bots(e, 'a');
+    const before = e.hc.sent.length;
+    e.hc.sendFault = (_t, text) => (text.includes('会超时') ? new HcError('timeout', 'terminal.send 超时') : null);
+    await e.crew.sendUserMessage('dm-a', '会超时', 'to1');
+    const m = await until(() => msgs(e, 'dm-a').find((x) => x.clientId === 'to1' && x.delivery === 'unknown'));
+    expect(m.deliveryNote).toContain('timeout');
+    await sleep(200);
+    expect(e.hc.sent.length).toBe(before);
+    expect(msgs(e, 'dm-a').find((x) => x.clientId === 'to1')!.delivery).toBe('unknown');
+  });
+
+  it('断线期间丢了 turn 事件、残留 turnState=working：重连快照后占用照样解除', async () => {
+    const e = await setup();
+    await bots(e, 'a');
+    const r = await room(e, ['a']);
+    const term = () => e.crew.getBot('a').terminal!;
+    script(e, () => {
+      e.hc.emitTurnState(term(), 'working');
+      e.hc.streamGap();
+      return [{ say: '说完了' }];
+    });
+    await say(e, r, '开始');
+    await until(() => botMsgs(e, r).length === 1);
+    await sleep(100);
+    e.hc.streamResume();
+    // quietMs 是 60 秒、回合超时 3 秒：要靠快照里的 turn 解除，不能等到超时
+    await idle(e, r);
+    expect(notices(e, r).some((t) => t.includes('还没说完'))).toBe(false);
+    expect(roomOf(e, r).pendingUserCount).toBe(0);
+  });
+
+  it('远端机器断线：正在进行的回合立即算失败，不等超时', async () => {
+    const e = await setup({ hc: new FakeHerdr({ workMs: 2000, bootMs: 10 }), timings: { turnTimeoutMs: 10_000 } });
+    await e.crew.createBot({ id: 'r1', name: 'R1', role: '', persona: '', agent: 'claude', machine: FAKE_REMOTE, cwd: '/srv/x', permissionMode: 'default' });
+    await until(() => e.crew.getBot('r1').roomsEnabled && ['idle', 'done'].includes(e.crew.getBot('r1').status.state));
+    const r = await room(e, ['r1']);
+    await say(e, r, '开始');
+    await until(() => roomOf(e, r).cycle?.current?.phase === 'working');
+    const t0 = Date.now();
+    e.hc.setOnline(FAKE_REMOTE, false);
+    await idle(e, r);
+    expect(Date.now() - t0).toBeLessThan(2000);
+    expect(notices(e, r).some((t) => t.includes('机器断线'))).toBe(true);
+    e.hc.setOnline(FAKE_REMOTE, true);
+  });
+
+  it('回答决策卡片后停止讨论，再「继续讨论」：提问的 bot 仍然先说', async () => {
+    const e = await setup({ hc: new FakeHerdr({ workMs: 200, bootMs: 10 }) });
+    await bots(e, 'a', 'b');
+    const r = await room(e, ['a', 'b']);
+    script(e, (x) =>
+      x.bot === 'b' && !x.prompt.includes('选 Y') ? [{ need: { question: '选哪个？', options: ['选 X', '选 Y'] } }] : [{ say: `${x.bot} 好` }],
+    );
+    await say(e, r, '@b 你定');
+    const need = await until(() => msgs(e, r).find((m) => m.type === 'need'));
+    await idle(e, r);
+    await e.crew.answerNeed(r, need.id, { option: '选 Y', clientId: 'ans1' });
+    await e.crew.stopRoom(r);
+    await until(() => roomOf(e, r).cycle === null);
+    await until(() => roomOf(e, r).pendingUserCount > 0);
+    const from = e.hc.sent.length;
+    e.crew.continueRoom(r);
+    await until(() => e.hc.sent.slice(from).some((s) => s.text.startsWith('<crew-turn')));
+    const first = e.hc.sent.slice(from).find((s) => s.text.startsWith('<crew-turn'))!;
+    expect(first.terminal).toBe(e.crew.getBot('b').terminal);
+  });
+
+  it('讨论进行中不能跳过待处理消息', async () => {
+    const e = await setup({ hc: new FakeHerdr({ workMs: 300, bootMs: 10 }) });
+    await bots(e, 'a');
+    const r = await room(e, ['a']);
+    await say(e, r, '开始');
+    await until(() => roomOf(e, r).cycle !== null);
+    await expect(e.crew.discardPending(r)).rejects.toMatchObject({ code: 'BOT_BUSY' });
+    await idle(e, r);
+  });
+
+  it('丢了 turn 事件、按安静结束，但 bot 发了言：水位照样推进', async () => {
+    const e = await setup({ timings: { quietMs: 200 } });
+    await bots(e, 'a');
+    const r = await room(e, ['a']);
+    e.hc.dropTurnEvents = true;
+    await say(e, r, '开始');
+    await idle(e, r);
+    expect(botMsgs(e, r)).toHaveLength(1);
+    expect(roomOf(e, r).pendingUserCount).toBe(0);
+  });
+});

@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type { Approval, Bot, Chat, Machine, Message, ServerEvent } from '@crew/shared';
+import type { Approval, Bot, Chat, Machine, Message, RoomChat, ServerEvent } from '@crew/shared';
 import {
   applyMessagesPage,
   applyMessagesSync,
+  applyNeedAnswerResponse,
   applyReconnectRecovery,
   applyServerEvent,
   createInitialStoreState,
@@ -10,7 +11,7 @@ import {
   selectSortedChats,
 } from './store.ts';
 
-function makeBot(id: string, ver: number, state: Bot['status']['state'] = 'idle'): Bot {
+function makeBot(id: string, ver: number, state: Bot['status']['state'] = 'idle', roomsEnabled = true): Bot {
   return {
     id,
     name: id.toUpperCase(),
@@ -23,6 +24,25 @@ function makeBot(id: string, ver: number, state: Bot['status']['state'] = 'idle'
     terminal: 't1',
     status: { state, machineOnline: true, queued: 0 },
     createdAt: '2026-12-10T00:00:00.000Z',
+    roomsEnabled,
+    ver,
+  };
+}
+
+function makeRoom(id: string, ver: number, lastTs?: string, members: string[] = ['fixer', 'reviewer']): RoomChat {
+  return {
+    id,
+    kind: 'room',
+    title: '演示群',
+    goal: '讨论方案',
+    members,
+    cycle: null,
+    dispatchedThroughSeq: 0,
+    pendingUserCount: 0,
+    lastMessage: lastTs ? { text: 'hello room', ts: lastTs, fromKind: 'bot' } : undefined,
+    lastSeq: 2,
+    readThroughSeq: 1,
+    unread: 1,
     ver,
   };
 }
@@ -298,7 +318,7 @@ describe('store ver/rev merge rules', () => {
       type: 'chat.upsert',
       chat: makeChat('reviewer', 1, '2026-12-10T02:00:00.000Z'),
     });
-    expect(selectSortedChats(state).map((c) => c.botId)).toEqual(['reviewer', 'fixer']);
+    expect(selectSortedChats(state).map((c) => c.id)).toEqual(['dm-reviewer', 'dm-fixer']);
 
     const page = applyMessagesPage(
       undefined,
@@ -312,5 +332,91 @@ describe('store ver/rev merge rules', () => {
     expect(synced.syncRev).toBe(9);
     expect(synced.byId['m2']).toBeUndefined(); // outside loaded window
     expect(synced.byId['m5']?.delivery).toBe('delivered');
+  });
+
+  it('P2a: merges DmChat & RoomChat union by ver, sorts mixed list, and applies AnswerNeedResponse', () => {
+    let state = createInitialStoreState();
+    state = applyServerEvent(state, {
+      type: 'chat.upsert',
+      chat: makeChat('fixer', 1, '2026-12-10T01:00:00.000Z'),
+    });
+    const room1 = makeRoom('room-abcd2345', 10, '2026-12-10T02:30:00.000Z');
+    state = applyServerEvent(state, { type: 'chat.upsert', chat: room1 });
+    // Older ver ignored
+    state = applyServerEvent(state, {
+      type: 'chat.upsert',
+      chat: { ...room1, title: '旧标题', ver: 9 },
+    });
+    expect(state.chats['room-abcd2345']?.title).toBe('演示群');
+    // Newer ver with empty members (after bot deletion) & cycle update wins
+    state = applyServerEvent(state, {
+      type: 'chat.upsert',
+      chat: { ...room1, members: [], pendingUserCount: 2, ver: 12 },
+    });
+    const updatedRoom = state.chats['room-abcd2345'];
+    expect(updatedRoom?.kind).toBe('room');
+    if (updatedRoom?.kind === 'room') {
+      expect(updatedRoom.members).toEqual([]);
+      expect(updatedRoom.pendingUserCount).toBe(2);
+    }
+    // Mixed DM + Room sorted by lastMessage.ts desc
+    expect(selectSortedChats(state).map((c) => c.id)).toEqual(['room-abcd2345', 'dm-fixer']);
+
+    // Load a need card in room and immediately apply AnswerNeedResponse
+    const needMsg: Message = {
+      id: 'm_need1',
+      chatId: 'room-abcd2345',
+      seq: 1,
+      rev: 1,
+      ts: '2026-12-10T02:00:00.000Z',
+      from: { kind: 'bot', id: 'fixer' },
+      trust: 'bot',
+      type: 'need',
+      text: '用哪个方案？',
+      need: { question: '用哪个方案？', options: ['方案 A', '方案 B'] },
+    };
+    state = {
+      ...state,
+      messagesByChat: {
+        'room-abcd2345': applyMessagesPage(
+          undefined,
+          { messages: [needMsg], hasMore: false, rev: 1 },
+          'initial',
+        ),
+      },
+    };
+    const answeredNeed: Message = {
+      ...needMsg,
+      rev: 3,
+      need: {
+        ...needMsg.need!,
+        answer: {
+          option: '方案 A',
+          messageId: 'm_ans1',
+          answeredAt: '2026-12-10T02:05:00.000Z',
+        },
+      },
+    };
+    const answerMsg: Message = {
+      id: 'm_ans1',
+      chatId: 'room-abcd2345',
+      seq: 2,
+      rev: 2,
+      ts: '2026-12-10T02:05:00.000Z',
+      from: { kind: 'user' },
+      trust: 'user',
+      type: 'text',
+      text: '方案 A',
+      replyTo: 'm_need1',
+      clientId: 'cid-1',
+    };
+    state = applyNeedAnswerResponse(state, 'room-abcd2345', {
+      answer: answerMsg,
+      need: answeredNeed,
+    });
+    const chatState = state.messagesByChat['room-abcd2345']!;
+    expect(chatState.ordered.map((m) => m.id)).toEqual(['m_need1', 'm_ans1']);
+    expect(chatState.byId['m_need1']?.need?.answer?.option).toBe('方案 A');
+    expect(chatState.byId['m_need1']?.need?.answer?.answeredAt).toBe('2026-12-10T02:05:00.000Z');
   });
 });

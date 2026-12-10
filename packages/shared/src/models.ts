@@ -194,6 +194,8 @@ export const Message = z.object({
   mentions: z.array(BotId).optional(),
   /** 回答决策卡片 → need 消息 id；审批附言 → `approval:<id>` */
   replyTo: z.string().optional(),
+  /** 审批附言：只发给这个 bot（刷新后审批可能已不在内存，前端据此显示「对 X 的审批说明」） */
+  noteTo: BotId.optional(),
   /** type = need */
   need: NeedCard.optional(),
   /** bot 发往已退出/已删除的群的消息转进它的 DM 时，记原群 id */

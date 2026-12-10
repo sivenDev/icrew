@@ -1,19 +1,24 @@
 import {
   API,
+  type AnswerNeedRequest,
+  type AnswerNeedResponse,
   type Approval,
   type Bot,
   type Chat,
   type CreateBotRequest,
+  type CreateRoomRequest,
   type ErrorCode,
   type Machine,
   type MeResponse,
   type Message,
   type MessagesPage,
   type ResolveApprovalRequest,
+  type RoomChat,
   type ScreenResponse,
   type SendMessageRequest,
   type SyncResponse,
   type UpdateBotRequest,
+  type UpdateRoomRequest,
 } from '@crew/shared';
 
 export class ApiRequestError extends Error {
@@ -161,6 +166,37 @@ export const api = {
 
   getChats(signal?: AbortSignal): Promise<Chat[]> {
     return request<Chat[]>(API.chats, { signal });
+  },
+
+  createRoom(req: CreateRoomRequest): Promise<RoomChat> {
+    return request<RoomChat>(API.rooms, { method: 'POST', body: req });
+  },
+
+  updateRoom(id: string, req: UpdateRoomRequest): Promise<RoomChat> {
+    return request<RoomChat>(API.room(id), { method: 'PATCH', body: req });
+  },
+
+  deleteRoom(id: string): Promise<void> {
+    return request<void>(API.room(id), { method: 'DELETE' });
+  },
+
+  stopRoom(id: string): Promise<RoomChat> {
+    return request<RoomChat>(API.roomStop(id), { method: 'POST' });
+  },
+
+  continueRoom(id: string): Promise<RoomChat> {
+    return request<RoomChat>(API.roomContinue(id), { method: 'POST' });
+  },
+
+  discardRoomPending(id: string): Promise<RoomChat> {
+    return request<RoomChat>(API.roomDiscardPending(id), { method: 'POST' });
+  },
+
+  answerNeed(chatId: string, messageId: string, req: AnswerNeedRequest): Promise<AnswerNeedResponse> {
+    return request<AnswerNeedResponse>(API.needAnswer(chatId, messageId), {
+      method: 'POST',
+      body: req,
+    });
   },
 
   getChatMessages(

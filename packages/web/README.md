@@ -1,6 +1,6 @@
 # @crew/web
 
-Crew 的 P1 Web/PWA 客户端（React + Vite + TypeScript strict + Tailwind CSS）。
+Crew 的 Web/PWA 客户端（P1 单聊 + P2a 群聊；React + Vite + TypeScript strict + Tailwind CSS）。
 
 ## 怎么跑
 
@@ -10,10 +10,10 @@ Crew 的 P1 Web/PWA 客户端（React + Vite + TypeScript strict + Tailwind CSS�
 # 1. 安装依赖
 pnpm install
 
-# 2. 启动 Fake 后端（http://127.0.0.1:7420，登录 token 为 dev）
+# 2. 启动 Fake 后端（http://127.0.0.1:7430，登录 token 为 dev，预置 fixer / reviewer / 演示群）
 pnpm dev:fake
 
-# 3. 另开终端启动前端开发服务器（http://localhost:5173，代理 /api 和 /bot 到 127.0.0.1:7420）
+# 3. 另开终端启动前端开发服务器（http://localhost:5173，代理 /api 和 /bot 到 127.0.0.1:7430）
 pnpm --filter @crew/web dev
 ```
 
@@ -21,11 +21,11 @@ pnpm --filter @crew/web dev
 
 ```sh
 pnpm --filter @crew/web typecheck   # TypeScript 严格类型检查
-pnpm --filter @crew/web test        # Vitest 单元测试（合并/断线恢复、Markdown 安全、表单校验）
+pnpm --filter @crew/web test        # Vitest 单元测试（合并/断线恢复、@补全与高亮、Markdown 安全、表单校验）
 pnpm --filter @crew/web build       # 构建产物到 packages/web/dist（由 Server 直接托管）
 ```
 
-> 生产构建完成后，直接访问 `http://127.0.0.1:7420`（或 `/login#token=dev`）即可由 Crew Server 托管静态资源和 SPA 路由；在开发模式下访问 `http://localhost:5173`（或 `http://localhost:5173/login#token=dev`），Vite 会将 `/api`（含 SSE）和 `/bot` 代理至后端。
+> 生产构建完成后，直接访问 `http://127.0.0.1:7430`（或 `/login#token=dev`）即可由 Crew Server 托管静态资源和 SPA 路由；在开发模式下访问 `http://localhost:5173`（或 `http://localhost:5173/login#token=dev`），Vite 会将 `/api`（含 SSE）和 `/bot` 代理至后端。
 
 ## 目录结构
 
