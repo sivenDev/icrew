@@ -18,7 +18,10 @@ export interface MachineOps {
   listFiles(on: string | null, dir: string): Promise<string[]>;
   readText(on: string | null, path: string): Promise<ReadOutcome>;
   removeFiles(on: string | null, paths: string[]): Promise<void>;
-  /** 移到同目录的 rejected/ 下 */
+  /**
+   * 把 `<home>/.crew/outbox/<bot>/<file>` 移到 `<home>/.crew/rejected/<bot>/`。
+   * 不放在 outbox 里：outbox 目录 Codex 沙箱可写，bot 能把 rejected/ 换成符号链接，让 Server 替它把文件挪到沙箱外（安全评审）
+   */
   reject(on: string | null, path: string): Promise<void>;
   removeDir(on: string | null, dir: string): Promise<void>;
 }
@@ -95,7 +98,12 @@ export class RealMachineOps implements MachineOps {
 
   async reject(on: string | null, path: string): Promise<void> {
     // 文件已经不在（被别的拉取处理了）算成功；移动失败要报出来，由调用方记下并跳过
-    await this.sh(on, '[ -e "$1" ] || exit 0; d=$(dirname "$1")/rejected && mkdir -p "$d" && mv -f -- "$1" "$d/"', [path]);
+    await this.sh(
+      on,
+      '[ -e "$1" ] || [ -L "$1" ] || exit 0; b=$(dirname "$1"); d=$(dirname "$(dirname "$b")")/rejected/$(basename "$b"); ' +
+        'umask 077 && mkdir -p "$d" && [ ! -L "$d" ] && mv -f -- "$1" "$d/"',
+      [path],
+    );
   }
 
   async removeDir(on: string | null, dir: string): Promise<void> {

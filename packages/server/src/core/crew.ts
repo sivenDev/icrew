@@ -1716,6 +1716,7 @@ export class Crew {
   private async cleanupRemote(machine: string | null, botId: string): Promise<void> {
     const home = await this.d.ops.home(machine);
     await this.d.ops.removeDir(machine, outboxDir(home, botId));
+    await this.d.ops.removeDir(machine, `${home}/.crew/rejected/${botId}`);
     await this.d.ops.removeFiles(machine, [turnMarkerPath(home, botId), whoamiPath(home, botId)]);
   }
 

@@ -690,7 +690,8 @@ export class FakeMachineOps implements MachineOps {
     const v = fs.get(p);
     if (v === undefined) return;
     fs.delete(p);
-    fs.set(path.join(path.dirname(p), 'rejected', path.basename(p)), v);
+    const outbox = path.dirname(p);
+    fs.set(path.join(path.dirname(path.dirname(outbox)), 'rejected', path.basename(outbox), path.basename(p)), v);
   }
 
   async removeDir(on: string | null, dir: string): Promise<void> {

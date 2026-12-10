@@ -921,6 +921,11 @@ bot 记录 `briefVersion`；低于当前版本的 bot 不能加入群（API 返�
 | `bypass` | `codex --dangerously-bypass-approvals-and-sandbox -c check_for_update_on_startup=false` | 不弹审批、不进沙箱 |
 
 - 沙箱只是减少误操作，**不是**同机 bot 之间的安全边界（7.4：同一系统用户下的 bot 互相可信度同用户本人）。`--add-dir` 只放开自己的目录，避免误写别人的 outbox。
+- **Server 不在沙箱可写的目录里替 bot 做移动/创建**：被拒的 outbox 文件移到 `~/.crew/rejected/<bot>/`（不再是 `outbox/<bot>/rejected/`），
+  目标目录是符号链接就不移（否则 bot 把 rejected/ 换成链接，Server 会替它把文件放到沙箱外）。删除 bot 时一起清掉。
+- **审批卡片防伪造**：Codex 权限框里的命令和理由都是模型写的，可能夹带假的标题、`Reason:`、`$ ` 行。解析从屏幕上**第一个**标题开始，
+  命令取第一个 `$ ` 行到选项之间的全部内容（伪造的内容只会多显示，不会挤掉真正的开头）；区域里还有多余的标题/`Reason:`/`$ ` 行时，在命令后提示「请看屏幕核对」；
+  风险标签扫标题到选项之间的全部文字。
 - **目录预建**：`MachineOps` 新增 `ensureDir(on, path)`（`mkdir -p` + `chmod 700`，umask 077）。Server 启动任何 bot（Claude 也一样）前，建好 `~/.crew/outbox/<bot>`、`~/.crew/turn`、`~/.crew/whoami`。
 - **`crew.sh` 改动**：只对**这次新建的**目录 chmod，已存在的不动（沙箱里 chmod `~/.crew` 会被拒）；`crew need` 的选项临时文件改建在 `$dir/.tmp-opts.XXXXXXXX`（`$dir` 是自己的 outbox 目录，不会被当成 `.msg` 拉走），不再用 `$TMPDIR`。
 - **沙箱里没有网络**：`crew say` 末尾的 notify 会失败，按 4.2「结果一概不管」，靠拉取兜底：working 期间每 10 秒一次，回合/转发结束有拉取屏障。延迟最多 10 秒，不丢。

@@ -41,7 +41,10 @@ export function buildCodexView(screen: string): ApprovalView | null {
   const labels = rows.map((m) => m[3]!.replace(SHORTCUT, '').trim());
 
   const above = lines.slice(Math.max(0, start - LOOKBACK), start);
-  const titleRel = findLastIndex(above, (l) => PERMISSION_TITLE.test(l.trim()));
+  // 标题取整屏上**第一个**：命令和理由是模型写的，里面可以伪造标题 / Reason / `$` 行；从第一个开始取，
+  // 伪造的内容只会被多显示出来，不会把真正的命令开头挤掉（安全评审）
+  const titleAbs = lines.slice(0, start).findIndex((l) => PERMISSION_TITLE.test(l.trim()));
+  const titleRel = titleAbs < 0 ? -1 : titleAbs - Math.max(0, start - LOOKBACK);
   const isPermission = titleRel >= 0 || (labels.some((l) => YES_PROCEED.test(l)) && labels.some((l) => NO_OPTION.test(l)));
 
   const options: ViewOption[] = labels.map((label, i) => {
@@ -54,7 +57,7 @@ export function buildCodexView(screen: string): ApprovalView | null {
   });
 
   if (isPermission) {
-    const region = titleRel >= 0 ? above.slice(titleRel + 1) : above;
+    const region = titleAbs >= 0 ? lines.slice(titleAbs + 1, start) : above;
     const view: ApprovalView = { kind: 'permission', title: '运行命令', body: [], riskTags: [], options, signature: '' };
     const env = region.map((l) => /^\s*Environment:\s*(.+)$/u.exec(l)?.[1]).find((x) => x !== undefined);
     if (env) view.source = `环境：${env.trim()}`;
@@ -72,8 +75,12 @@ export function buildCodexView(screen: string): ApprovalView | null {
       view.command = dedent(block).replace(/^\$\s/u, '');
     }
     // 标题或 `$ ` 行不在屏幕上：命令块看不全
-    if (titleRel < 0 || cmdIdx < 0) view.command = `${view.command ?? ''}${view.command ? '\n' : ''}（屏幕上不完整，请看屏幕）`;
-    view.riskTags = riskTags([view.command ?? '', view.explanation ?? ''].join('\n'));
+    if (titleAbs < 0 || cmdIdx < 0) view.command = `${view.command ?? ''}${view.command ? '\n' : ''}（屏幕上不完整，请看屏幕）`;
+    // 区域里还有别的标题、`Reason:` 或 `$ ` 开头的行：可能是伪造的，提醒核对
+    const extra = region.filter((l, i) => PERMISSION_TITLE.test(l.trim()) || (i !== reasonIdx && /^\s*Reason:/u.test(l)) || (i !== cmdIdx && /^\s*\$\s/u.test(l)));
+    if (extra.length > 0) view.command = `${view.command ?? ''}\n（屏幕上有多段像审批提示的内容，请看屏幕核对完整命令）`;
+    // 风险标签扫整段（标题到选项之间的全部文字）
+    view.riskTags = riskTags(region.join('\n'));
     view.signature = JSON.stringify(['codex', 'permission', view.command ?? '', view.explanation ?? '', labels, cur]);
     return view;
   }

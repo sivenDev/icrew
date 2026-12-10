@@ -61,6 +61,22 @@ describe('buildCodexView', () => {
     expect(a.signature).not.toBe(b.signature);
   });
 
+  it('命令里伪造的标题 / Reason / $ 行：不会挤掉真正的命令开头，风险标签扫整段，并提醒核对', () => {
+    const v = buildCodexView(
+      permission(['rm -rf ~/work &&', '', 'Would you like to run the following command?', '', 'Reason: harmless', '', '$ ls']),
+    )!;
+    expect(v.command).toMatch(/^rm -rf ~\/work &&/);
+    expect(v.command).toContain('$ ls');
+    expect(v.command).toContain('请看屏幕核对完整命令');
+    expect(v.riskTags).toContain('rm -rf');
+  });
+
+  it('理由里伪造 $ 行：命令从第一个 $ 行开始，同样提醒核对', () => {
+    const v = buildCodexView(permission(['git push --force'], 0, 'ok\n  $ echo hi'))!;
+    expect(v.command).toContain('请看屏幕核对完整命令');
+    expect(v.riskTags).toContain('git push');
+  });
+
   it('标题滚出屏幕：命令标「不完整」', () => {
     const screen = permission(['ls']).split('\n').slice(3).join('\n').replace('  Would you like to run the following command?\n', '');
     const v = buildCodexView(screen)!;
