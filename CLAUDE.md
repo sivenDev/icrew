@@ -5,11 +5,12 @@
 
 ## 现状
 
-- 设计：`docs/design.md`（经 codex、agy 多轮评审）。P1 单聊规格在第 8 节，P2a 群聊规格在第 10 节。
-- 已完成并上线（本机正式服务）：P1 单聊 + 跨机器；P2a 群聊（轮流发言、@、pass、决策卡片、群内审批）。评审记录在 `docs/reviews/`。
+- 设计：`docs/design.md`（经 codex、agy 多轮评审）。P1 单聊规格在第 8 节，P2a 群聊在第 10 节，P2b 第一批在第 11 节。
+- 已完成并上线（本机正式服务）：P1 单聊 + 跨机器；P2a 群聊（轮流发言、@、pass、决策卡片、群内审批）；
+  P2b 第一批：Codex bot、`crew message`（bot 互发，转发回合独占终端、最多 2 跳）、`crew whoami`、⌘K 搜索与跳转。评审记录在 `docs/reviews/`。
 - 分工：Claude Code 负责 `packages/shared`（前后端契约）、`packages/server`、`packages/cli`；agy 负责 `packages/web`（任务说明在 `docs/tasks/`）。
   流程：设计 → agy、codex 评审 → 实现 → 交叉评审 → 真机冒烟。
-- 下一步：P2b（Codex bot、⌘K 搜索、接管已运行的 Agent、`crew message` 跨会话、`crew whoami/profile`）；上云放到最后。
+- 下一步：P2b 第二批（接管已运行的 Agent）；`crew profile update` 不做（见 11.5）；上云放到最后。
 - 已定：TypeScript（Server 直接跑 `.ts`，无构建）、Web(PWA) 优先、名字叫 Crew、新仓库 `git@github.com:sivenDev/icrew.git`。
 
 ## 常用命令
@@ -20,6 +21,7 @@
   数据 `~/.crew/`，日志 `~/.crew/server.log`（10MB 轮转）；改了 Server 代码后 `launchctl kickstart -k gui/$(id -u)/dev.crew.server` 重启。
   对外经 `tailscale serve`（https://macbook-pro-10.tail8e77af.ts.net，仅 tailnet）。
 - `pnpm smoke:real`：真机冒烟，在本机和 agent103 各起一个 `crew-test-*` bot，问答一轮后删除。会花一点 Claude 用量。
+  P2b：`node packages/server/scripts/real-smoke-p2b.ts`（本机 Codex + agent103 Claude：沙箱里 crew say、whoami、跨机器 crew message、Codex 审批卡片）。
 
 ## 参考
 
