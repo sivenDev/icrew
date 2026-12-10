@@ -9,6 +9,7 @@ import {
   type ExecResult,
   type HcEvent,
   type HcMachine,
+  type HcState,
   type HcStatus,
   type HcTerminal,
   type HerdrClient,
@@ -303,7 +304,9 @@ export class RealHerdr implements HerdrClient {
     const conn = new RpcConn('events', this.log, this.hcBin);
     this.events = conn;
     conn.onExit = () => {
-      if (this.events === conn) this.restartEventsLater();
+      if (this.events !== conn) return;
+      this.sub?.fn({ type: 'stream_down' });
+      this.restartEventsLater();
     };
     conn.onNotification = (method, params) => this.onEventNote(method, params);
     conn.start();
@@ -319,7 +322,10 @@ export class RealHerdr implements HerdrClient {
       .catch((e) => {
         this.log(`订阅 hc 事件失败：${String(e)}`);
         conn.stop();
-        if (this.events === conn) this.restartEventsLater();
+        if (this.events === conn) {
+          this.sub?.fn({ type: 'stream_down' });
+          this.restartEventsLater();
+        }
       });
   }
 
@@ -356,7 +362,7 @@ export class RealHerdr implements HerdrClient {
         sub.fn({ type: 'status', address, status: toStatus(data.status), statusMs: numOrNull(data.status_ms) });
         return;
       case 'turn':
-        sub.fn({ type: 'turn', address, turn: Number(data.turn ?? 0) });
+        sub.fn({ type: 'turn', address, turn: Number(data.turn ?? 0), state: typeof data.state === 'string' ? (data.state as HcState) : null });
         return;
       case 'finished':
         sub.fn({ type: 'finished', address, exitCode: numOrNull(data.exit_code), reason: (data.reason as string | null) ?? null });

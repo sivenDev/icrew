@@ -7,9 +7,11 @@ import { streamSSE } from 'hono/streaming';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { z } from 'zod';
 import {
+  AnswerNeedRequest,
   BotId,
   ChatId,
   CreateBotRequest,
+  CreateRoomRequest,
   ERROR_STATUS,
   EntityId,
   LoginRequest,
@@ -18,7 +20,9 @@ import {
   ResolveApprovalRequest,
   SendMessageRequest,
   SyncQuery,
+  RoomChatId,
   UpdateBotRequest,
+  UpdateRoomRequest,
   type ErrorCode,
   type ServerEvent,
 } from '@crew/shared';
@@ -258,6 +262,26 @@ export function createApp(deps: AppDeps): Hono<{ Variables: Vars }> {
     const req = await body(c, ReadRequest);
     return c.json(await crew.chats.markRead(id, req.throughSeq));
   });
+
+  // 决策卡片（docs/design.md 10.7）
+  app.post('/api/chats/:id/needs/:messageId/answer', async (c) => {
+    const id = mustChat(c);
+    const needId = param(c, 'messageId', EntityId);
+    const req = await body(c, AnswerNeedRequest);
+    return c.json(await crew.answerNeed(id, needId, req));
+  });
+
+  // ---------- 群（docs/design.md 10.3） ----------
+  const roomId = (c: Context) => param(c, 'id', RoomChatId);
+  app.post('/api/rooms', async (c) => c.json(await crew.createRoom(await body(c, CreateRoomRequest)), 201));
+  app.patch('/api/rooms/:id', async (c) => c.json(await crew.updateRoom(roomId(c), await body(c, UpdateRoomRequest))));
+  app.delete('/api/rooms/:id', async (c) => {
+    await crew.deleteRoom(roomId(c));
+    return c.body(null, 204);
+  });
+  app.post('/api/rooms/:id/stop', (c) => c.json(crew.stopRoom(roomId(c))));
+  app.post('/api/rooms/:id/continue', (c) => c.json(crew.continueRoom(roomId(c))));
+  app.post('/api/rooms/:id/discard-pending', async (c) => c.json(await crew.discardPending(roomId(c))));
 
   // ---------- 审批 ----------
   app.get('/api/approvals', (c) => c.json(crew.approvals.list()));

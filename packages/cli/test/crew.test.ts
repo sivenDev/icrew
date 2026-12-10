@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, existsSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -123,6 +123,89 @@ describe.each(SHELLS)('crew say（%s）', (shell) => {
     const down = await run(shell, ['say', 'dm-fixer', 'hi2'], { HOME: home, CREW_BOT: 'fixer', CREW_URL: 'http://127.0.0.1:9', CREW_TOKEN: 't' });
     expect(down.code).toBe(0);
     expect(readdirSync(outbox(home))).toHaveLength(2);
+    rmSync(home, { recursive: true });
+  });
+});
+
+describe.each(SHELLS)('crew pass / need / 回合标记（%s）', (shell) => {
+  const mkHome = () => mkdtempSync(path.join(tmpdir(), 'crew-cli-'));
+  const outbox = (home: string) => path.join(home, '.crew/outbox/fixer');
+  const only = (home: string) => {
+    const files = readdirSync(outbox(home)).filter((f) => ID_RE.test(f));
+    expect(files).toHaveLength(1);
+    return readFileSync(path.join(outbox(home), files[0]!), 'utf8');
+  };
+  const marker = (home: string, content: string) => {
+    const dir = path.join(home, '.crew/turn');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, 'fixer'), content);
+  };
+
+  it('pass：type 头、空正文', async () => {
+    const home = mkHome();
+    const r = await run(shell, ['pass', 'room-abcdefgh'], { HOME: home, CREW_BOT: 'fixer' });
+    expect(r.code).toBe(0);
+    expect(only(home)).toMatch(/^chat: room-abcdefgh\nts: \S+\ntype: pass\n\n$/);
+    rmSync(home, { recursive: true });
+  });
+
+  it('need：每个选项一行，问题在正文', async () => {
+    const home = mkHome();
+    const r = await run(shell, ['need', 'room-abcdefgh', '先修哪个？', '--option', '登录超时', '--option', '导出 "乱码"'], { HOME: home, CREW_BOT: 'fixer' });
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/不要等回答/);
+    expect(only(home)).toMatch(/^chat: room-abcdefgh\nts: \S+\ntype: need\noption: 登录超时\noption: 导出 "乱码"\n\n先修哪个？$/);
+    rmSync(home, { recursive: true });
+  });
+
+  it('need：选项含换行、数量不对、缺问题都拒绝，不留文件', async () => {
+    const home = mkHome();
+    const bad = [
+      ['need', 'room-abcdefgh', 'q', '--option', 'a\nchat: dm-x', '--option', 'b'],
+      ['need', 'room-abcdefgh', 'q', '--option', 'a\rb', '--option', 'b'],
+      ['need', 'room-abcdefgh', 'q', '--option', 'a'],
+      ['need', 'room-abcdefgh', 'q', ...Array.from({ length: 7 }, (_, i) => ['--option', `o${i}`]).flat()],
+      ['need', 'room-abcdefgh', '--option', 'a', '--option', 'b'],
+      ['need', 'room-abcdefgh', 'q', '--option'],
+    ];
+    for (const args of bad) {
+      const r = await run(shell, args, { HOME: home, CREW_BOT: 'fixer' });
+      expect(r.code, JSON.stringify(args)).not.toBe(0);
+    }
+    expect(existsSync(outbox(home)) ? readdirSync(outbox(home)) : []).toEqual([]);
+    rmSync(home, { recursive: true });
+  });
+
+  it('回合标记：发往标记里那个 chat 的消息带 turn 头，别的 chat 不带', async () => {
+    const home = mkHome();
+    marker(home, 'room-abcdefgh c_1 t_2\n');
+    await run(shell, ['say', 'room-abcdefgh', '群里'], { HOME: home, CREW_BOT: 'fixer' });
+    await run(shell, ['say', 'dm-fixer', '私聊'], { HOME: home, CREW_BOT: 'fixer' });
+    const files = readdirSync(outbox(home))
+      .filter((f) => ID_RE.test(f))
+      .sort();
+    const [room, dm] = files.map((f) => readFileSync(path.join(outbox(home), f), 'utf8'));
+    expect(room).toMatch(/^chat: room-abcdefgh\nts: \S+\nturn: c_1 t_2\n\n群里$/);
+    expect(dm).not.toContain('turn:');
+    rmSync(home, { recursive: true });
+  });
+
+  it('回合标记内容不合法或为空：忽略', async () => {
+    const home = mkHome();
+    for (const content of ['', 'room-abcdefgh c_1\n', 'room-abcdefgh c;1 t_2\n', 'room-abcdefgh $(x) t\n']) {
+      marker(home, content);
+      await run(shell, ['say', 'room-abcdefgh', 'x'], { HOME: home, CREW_BOT: 'fixer' });
+    }
+    for (const f of readdirSync(outbox(home)).filter((f) => ID_RE.test(f))) expect(readFileSync(path.join(outbox(home), f), 'utf8')).not.toContain('turn:');
+    rmSync(home, { recursive: true });
+  });
+
+  it('群 chat 格式校验', async () => {
+    const home = mkHome();
+    for (const chat of ['room-ABCDEFGH', 'room-abc;rm', 'room-']) {
+      const r = await run(shell, ['say', chat, 'x'], { HOME: home, CREW_BOT: 'fixer' });
+      expect(r.code, chat).not.toBe(0);
+    }
     rmSync(home, { recursive: true });
   });
 });

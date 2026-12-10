@@ -225,6 +225,23 @@ export class Approvals {
     return trimmed ? { ok: true, approval: e.approval, option, note: trimmed } : { ok: true, approval: e.approval, option };
   }
 
+  /** 卡片绑定的终端（审批附言只发给它） */
+  terminalOf(id: string): string | null {
+    return this.entries.get(id)?.terminal ?? null;
+  }
+
+  /** 删群时：这个群里未完成的卡片改挂到对应 bot 的 DM。返回被移动的卡片 */
+  moveChat(fromChatId: string, toChatId: (botId: string) => string): Approval[] {
+    const moved: Approval[] = [];
+    for (const e of this.entries.values()) {
+      if (e.approval.chatId !== fromChatId || (e.approval.state !== 'pending' && e.approval.state !== 'resolving')) continue;
+      e.approval = { ...e.approval, chatId: toChatId(e.approval.botId), ver: this.clock.next() };
+      this.emit(e.approval);
+      moved.push(e.approval);
+    }
+    return moved;
+  }
+
   /** 删除 bot / 终端结束时：作废它的所有未完成卡片 */
   dropBot(botId: string): void {
     this.bump(`b:${botId}`);

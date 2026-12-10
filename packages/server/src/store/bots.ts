@@ -17,6 +17,10 @@ export interface StoredBot {
   terminal: string | null;
   /** 完成了就绪握手（发过身份说明）的终端地址。Server 重启时只接回这个终端，别的（握手到一半的）结束掉 */
   briefedTerminal?: string | null;
+  /** 握手时用的身份说明版本（docs/design.md 10.10）；没有 = P1 */
+  briefVersion?: number;
+  /** 最近一次往终端发东西：发之前写入，执行结束（终端占用解除）后清掉；重启接回时据此判断是否占用（10.5） */
+  lastSend?: { terminal: string; baseline: number } | null;
   /** 用户的意图：要不要让它跑着（stop 之后为 false，start 之后为 true） */
   wantRunning: boolean;
   tokenHash: string | null;

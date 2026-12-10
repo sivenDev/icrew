@@ -11,8 +11,11 @@
 
 ## 常用命令
 
-- `pnpm dev:fake`：用 FakeHerdr 起 Server（http://127.0.0.1:7420，token `dev`，数据在 `.crew/dev-fake/`），界面开发用。
+- `pnpm dev:fake`：用 FakeHerdr 起 Server（http://127.0.0.1:7430，token `dev`，数据在 `.crew/dev-fake/`），界面开发用。7420 是正式服务。
 - `pnpm test` / `pnpm typecheck` / `pnpm format`。
+- 正式服务（本机）：launchd 用户服务 `dev.crew.server`，`node packages/server/src/main.ts service install|uninstall` 安装/卸载；
+  数据 `~/.crew/`，日志 `~/.crew/server.log`（10MB 轮转）；改了 Server 代码后 `launchctl kickstart -k gui/$(id -u)/dev.crew.server` 重启。
+  对外经 `tailscale serve`（https://macbook-pro-10.tail8e77af.ts.net，仅 tailnet）。
 - `pnpm smoke:real`：真机冒烟，在本机和 agent103 各起一个 `crew-test-*` bot，问答一轮后删除。会花一点 Claude 用量。
 
 ## 参考

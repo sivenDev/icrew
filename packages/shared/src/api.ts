@@ -1,6 +1,6 @@
 // 用户 API 的请求/响应、错误码、SSE 事件（docs/design.md 8.2、8.3、8.4）。
 import { z } from 'zod';
-import { Approval, Bot, BotId, Chat, ChatId, Machine, Message, PermissionMode, AgentKind } from './models.ts';
+import { Approval, Bot, BotId, Chat, ChatId, Machine, Message, PermissionMode, AgentKind, ROOM_MAX_MEMBERS } from './models.ts';
 
 export const ErrorCode = z.enum([
   'UNAUTHORIZED',
@@ -9,6 +9,8 @@ export const ErrorCode = z.enum([
   'NOT_FOUND',
   'BOT_EXISTS',
   'BOT_BUSY',
+  /** 旧版本启动的 bot 不能加入群，重启后升级（docs/design.md 10.10） */
+  'BOT_OUTDATED',
   'MACHINE_OFFLINE',
   'APPROVAL_STALE',
   'RATE_LIMITED',
@@ -24,6 +26,7 @@ export const ERROR_STATUS: Record<ErrorCode, number> = {
   NOT_FOUND: 404,
   BOT_EXISTS: 409,
   BOT_BUSY: 409,
+  BOT_OUTDATED: 409,
   MACHINE_OFFLINE: 503,
   APPROVAL_STALE: 409,
   RATE_LIMITED: 429,
@@ -84,6 +87,40 @@ export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export const ReadRequest = z.object({ throughSeq: z.number().int().nonnegative() });
 export type ReadRequest = z.infer<typeof ReadRequest>;
 
+// ---- 群（docs/design.md 10.3） ----
+const RoomMembers = z
+  .array(BotId)
+  .min(1, '群里至少要有 1 个 bot')
+  .max(ROOM_MAX_MEMBERS, `群里最多 ${ROOM_MAX_MEMBERS} 个 bot`)
+  .refine((a) => new Set(a).size === a.length, '成员不能重复');
+
+export const CreateRoomRequest = z.object({
+  title: z.string().trim().min(1).max(64),
+  goal: z.string().max(2000).default(''),
+  members: RoomMembers,
+});
+export type CreateRoomRequest = z.input<typeof CreateRoomRequest>;
+
+export const UpdateRoomRequest = z.object({
+  title: z.string().trim().min(1).max(64).optional(),
+  goal: z.string().max(2000).optional(),
+  members: RoomMembers.optional(),
+});
+export type UpdateRoomRequest = z.infer<typeof UpdateRoomRequest>;
+
+/** option 必须与卡片上的某个选项完全相同；option 为空时 text 必填。 */
+export const AnswerNeedRequest = z
+  .object({
+    option: z.string().min(1).max(100).optional(),
+    text: z.string().trim().min(1).max(2000).optional(),
+    clientId: z.string().min(1).max(64),
+  })
+  .refine((r) => r.option !== undefined || r.text !== undefined, '选一个选项或写一个回答');
+export type AnswerNeedRequest = z.infer<typeof AnswerNeedRequest>;
+
+export const AnswerNeedResponse = z.object({ answer: Message, need: Message });
+export type AnswerNeedResponse = z.infer<typeof AnswerNeedResponse>;
+
 // ---- 审批 ----
 export const ResolveApprovalRequest = z.object({
   optionId: z.string().min(1),
@@ -123,6 +160,12 @@ export const API = {
   botInterrupt: (id: string) => `/api/bots/${id}/interrupt`,
   botScreen: (id: string) => `/api/bots/${id}/screen`,
   chats: '/api/chats',
+  rooms: '/api/rooms',
+  room: (id: string) => `/api/rooms/${id}`,
+  roomStop: (id: string) => `/api/rooms/${id}/stop`,
+  roomContinue: (id: string) => `/api/rooms/${id}/continue`,
+  roomDiscardPending: (id: string) => `/api/rooms/${id}/discard-pending`,
+  needAnswer: (chatId: string, messageId: string) => `/api/chats/${chatId}/needs/${messageId}/answer`,
   chatMessages: (id: string) => `/api/chats/${id}/messages`,
   chatSync: (id: string) => `/api/chats/${id}/sync`,
   chatRead: (id: string) => `/api/chats/${id}/read`,

@@ -35,7 +35,10 @@ export type HcEvent =
   | { type: 'snapshot'; terminals: HcTerminal[] }
   | { type: 'created'; terminal: HcTerminal }
   | { type: 'status'; address: string; status: HcStatus | null; statusMs: number | null }
-  | { type: 'turn'; address: string; turn: number }
+  /** 回合结束：state 是结束时的状态（idle / done / error …），hc 没给时为 null */
+  | { type: 'turn'; address: string; turn: number; state: HcState | null }
+  /** 事件流断开（重连后会先来一条 snapshot）；终端占用的 60 秒安静计时在断开期间暂停 */
+  | { type: 'stream_down' }
   | { type: 'finished'; address: string; exitCode: number | null; reason: string | null }
   | { type: 'lost'; address: string }
   | { type: 'removed'; address: string };

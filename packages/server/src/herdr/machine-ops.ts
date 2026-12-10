@@ -6,6 +6,8 @@ export type ReadOutcome = { ok: true; text: string } | { ok: false; reason: 'not
 
 export interface MachineOps {
   home(on: string | null): Promise<string>;
+  /** 写入普通文本文件（0600，目录不存在就建） */
+  writeText(on: string | null, path: string, content: string): Promise<void>;
   /** 写入并 chmod 755 */
   installExecutable(on: string | null, path: string, content: string): Promise<void>;
   /** 目录里的文件名（不含子目录），目录不存在返回 [] */
@@ -35,6 +37,12 @@ export class RealMachineOps implements MachineOps {
     if (!home.startsWith('/')) throw new HcError('bad_home', `无法取得 ${on ?? '本机'} 的 HOME：${home}`);
     this.homes.set(key, home);
     return home;
+  }
+
+  async writeText(on: string | null, path: string, content: string): Promise<void> {
+    const dir = path.slice(0, path.lastIndexOf('/'));
+    await this.sh(on, 'umask 077 && mkdir -p "$1"', [dir]);
+    await this.hc.writeFile(on, path, Buffer.from(content, 'utf8'));
   }
 
   async installExecutable(on: string | null, path: string, content: string): Promise<void> {

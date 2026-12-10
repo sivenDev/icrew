@@ -1,5 +1,6 @@
 // 内存里的 herdr-core + 执行机器文件系统（docs/design.md 7.2）。用于单元测试和 `pnpm dev:fake`。
 // 模拟的 Agent：启动后 idle；收到用户消息 → working → 往 outbox 写一条回声并提醒 Server → done。
+// 收到群回合提示（<crew-turn>）→ 按 onTurn 脚本（默认：第 1 轮说一句，之后 pass）往群里写，像 crew 脚本一样带上回合标记。
 // `/fake …` 指令由 Server 在进投递队列之前拦截，调用 control()。
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
@@ -132,6 +133,23 @@ interface FakeTerm {
   timers: Set<NodeJS.Timeout>;
 }
 
+/** 群回合里模拟 Agent 做的事 */
+export type FakeTurnAction =
+  | { say: string }
+  | { pass: true }
+  | { need: { question: string; options: string[] } }
+  /** 进入权限审批，停住（测试里再 keys / unblock） */
+  | { block: true }
+  /** 写一条带指定 turn 头的消息（模拟旧回合的迟到消息） */
+  | { raw: string };
+
+export interface FakeTurnContext {
+  bot: string;
+  chat: string;
+  round: number;
+  prompt: string;
+}
+
 export interface FakeOptions {
   /** 模拟 Agent 处理一条消息的时间 */
   workMs?: number;
@@ -149,6 +167,8 @@ export class FakeHerdr implements HerdrClient {
   private seq = 0;
   /** Server 注入：模拟 crew 脚本的 notify */
   onNotify: (botId: string, token: string) => void = () => {};
+  /** 测试注入：群回合里做什么。返回 null 用默认行为 */
+  onTurn: (ctx: FakeTurnContext) => FakeTurnAction[] | null = () => null;
   private readonly workMs: number;
   private readonly bootMs: number;
 
@@ -211,8 +231,16 @@ export class FakeHerdr implements HerdrClient {
     const before = t.status.state;
     this.setStatus(t, { state: 'working', msg: '处理中' });
     const isBrief = text.includes('<crew-brief');
+    const turn = /^<crew-turn chat="(room-[a-z2-7]{8})" round="(\d+)">/u.exec(text);
+    const note = /^<crew-message chat="([^"]+)" from="user" kind="approval-note">/u.exec(text);
     this.later(t, isBrief ? Math.min(this.workMs, 200) : this.workMs, () => {
-      if (!isBrief) this.writeOutbox(t, `收到：${extractUserText(text).slice(0, 500)}`);
+      if (turn) {
+        if (this.fakeTurn(t, turn[1]!, Number(turn[2]), text) === 'blocked') return;
+      } else if (note) {
+        this.writeOutbox(t, '（fake）好的，按你的说明调整。', note[1]!);
+      } else if (!isBrief) {
+        this.writeOutbox(t, `收到：${extractUserText(text).slice(0, 500)}`);
+      }
       this.endTurn(t);
     });
     return { turn: t.turn, status: before, started: true };
@@ -363,12 +391,48 @@ export class FakeHerdr implements HerdrClient {
   }
 
   // ---------- 内部 ----------
-  private writeOutbox(t: FakeTerm, body: string): void {
+  /** 群回合：按脚本写消息。进入审批时返回 blocked（不结束回合） */
+  private fakeTurn(t: FakeTerm, chat: string, round: number, prompt: string): 'ok' | 'blocked' {
+    const bot = t.env.CREW_BOT ?? '?';
+    const actions = this.onTurn({ bot, chat, round, prompt }) ?? defaultTurn(bot, round, prompt);
+    for (const a of actions) {
+      if ('say' in a) this.writeOutbox(t, a.say, chat);
+      else if ('pass' in a) this.writeOutbox(t, '', chat, { type: 'pass' });
+      else if ('need' in a) this.writeOutbox(t, a.need.question, chat, { type: 'need', options: a.need.options });
+      else if ('raw' in a) this.writeRaw(t, a.raw);
+      else if ('block' in a) {
+        this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, PERMISSION_SCREEN);
+        return 'blocked';
+      }
+    }
+    return 'ok';
+  }
+
+  /** 和 crew 脚本一样：发往回合标记里那个 chat 的消息带 turn 头 */
+  private turnHeader(t: FakeTerm, chat: string): string {
+    const bot = t.env.CREW_BOT ?? '';
+    const marker = (this.fsOf(t.machine).get(path.join(HOME, '.crew/turn', bot)) ?? '').trim().split(' ');
+    return marker.length === 3 && marker[0] === chat ? `turn: ${marker[1]} ${marker[2]}\n` : '';
+  }
+
+  private writeRaw(t: FakeTerm, content: string): void {
     const bot = t.env.CREW_BOT;
     if (!bot) return;
-    const chat = `dm-${bot}`;
+    this.fsOf(t.machine).set(path.join(HOME, '.crew/outbox', bot, `${idNow()}.msg`), content);
+    if (t.machine === null || this.online.get(t.machine)) this.onNotify(bot, t.env.CREW_TOKEN ?? '');
+  }
+
+  private writeOutbox(t: FakeTerm, body: string, chatId?: string, opts: { type?: 'pass' | 'need'; options?: string[] } = {}): void {
+    const bot = t.env.CREW_BOT;
+    if (!bot) return;
+    const chat = chatId ?? `dm-${bot}`;
     const file = path.join(HOME, '.crew/outbox', bot, `${idNow()}.msg`);
-    this.fsOf(t.machine).set(file, `chat: ${chat}\nts: ${new Date().toISOString()}\n\n${body}`);
+    const head =
+      `chat: ${chat}\nts: ${new Date().toISOString()}\n` +
+      (opts.type ? `type: ${opts.type}\n` : '') +
+      this.turnHeader(t, chat) +
+      (opts.options ?? []).map((o) => `option: ${o}\n`).join('');
+    this.fsOf(t.machine).set(file, `${head}\n${body}`);
     if (t.noNotify) {
       t.noNotify = false;
       return;
@@ -379,7 +443,7 @@ export class FakeHerdr implements HerdrClient {
   private endTurn(t: FakeTerm): void {
     t.turn++;
     this.setStatus(t, { state: 'done', msg: '' }, IDLE_SCREEN);
-    this.emit({ type: 'turn', address: t.address, turn: t.turn }, t);
+    this.emit({ type: 'turn', address: t.address, turn: t.turn, state: 'done' }, t);
   }
 
   private finish(t: FakeTerm, code: number | null): void {
@@ -471,6 +535,10 @@ export class FakeMachineOps implements MachineOps {
     return HOME;
   }
 
+  async writeText(on: string | null, p: string, content: string): Promise<void> {
+    await this.hc.writeFile(on, p, Buffer.from(content));
+  }
+
   async installExecutable(on: string | null, p: string, content: string): Promise<void> {
     await this.hc.writeFile(on, p, Buffer.from(content));
   }
@@ -525,6 +593,18 @@ function idNow(): string {
   const stamp = d.toISOString().replace(/[-:]/g, '').slice(0, 15);
   const frac = (ns % 1_000_000_000n).toString().padStart(9, '0');
   return `${stamp}.${frac}Z-${randomBytes(8).toString('hex')}`;
+}
+
+/**
+ * 默认的群回合行为（界面开发用）：第 1 轮说一句，之后 pass。
+ * 本次讨论的用户消息里有 /need → 发决策卡片；有 /block → 进入权限审批。
+ */
+function defaultTurn(bot: string, round: number, prompt: string): FakeTurnAction[] {
+  const requests = prompt.slice(prompt.indexOf('本次讨论要处理的用户消息'), prompt.indexOf('\n---\n'));
+  if (round > 1) return [{ pass: true }];
+  if (requests.includes('/need')) return [{ need: { question: `（fake）${bot} 问：先做哪个？`, options: ['先修 bug', '先写测试', '都不做'] } }];
+  if (requests.includes('/block')) return [{ block: true }];
+  return [{ say: `（fake）${bot} 第 1 轮发言：收到。` }];
 }
 
 /** 从 <crew-message> 包装里取出用户原文（回声用） */

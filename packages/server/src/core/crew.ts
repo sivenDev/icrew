@@ -1,16 +1,17 @@
-// Crew 的核心编排（docs/design.md 8.5）：bot 生命周期与就绪握手、用户消息投递、outbox 拉取、
-// 事件对账、机器在线轮询、审批。HTTP 层只调用这里的公开方法。
+// Crew 的核心编排（docs/design.md 8.5、10.5）：bot 生命周期与就绪握手、每 bot 一个终端调度器（DM 投递 + 群回合租约 + 终端占用）、
+// outbox 拉取（唯一入库路径）、事件对账、机器在线轮询、审批、群。HTTP 层只调用这里的公开方法。
 import type { Approval, Bot, BotState, Chat, Machine, Message, ServerEvent } from '@crew/shared';
-import type { CreateBotRequest, ErrorCode, UpdateBotRequest } from '@crew/shared';
+import type { AnswerNeedRequest, CreateBotRequest, CreateRoomRequest, ErrorCode, UpdateBotRequest, UpdateRoomRequest } from '@crew/shared';
 import { saveConfig, type CrewConfig, type Paths } from '../config.ts';
 import type { MachineOps } from '../herdr/machine-ops.ts';
-import { HcError, type HcEvent, type HcStatus, type HcTerminal, type HerdrClient } from '../herdr/types.ts';
+import { HcError, type HcEvent, type HcState, type HcStatus, type HcTerminal, type HerdrClient } from '../herdr/types.ts';
 import { BotStore, type StoredBot } from '../store/bots.ts';
-import { ChatStore } from '../store/chats.ts';
+import { ChatStore, isRoomId, type BotMessageFields } from '../store/chats.ts';
 import { hashToken, KeyedMutex, newToken, nowIso, tokenMatches, VerClock } from '../util.ts';
 import { Approvals } from './approvals.ts';
-import { OUTBOX_FILE, outboxDir, parseOutboxFile } from './outbox.ts';
-import { agentArgv, briefPrompt, chatIdOf, wrapUserMessage } from './prompts.ts';
+import { OUTBOX_FILE, outboxDir, parseOutboxFile, turnMarkerPath, type ParsedOutbox } from './outbox.ts';
+import { agentArgv, approvalNotePrompt, BRIEF_VERSION, briefPrompt, chatIdOf, encLine, wrapUserMessage } from './prompts.ts';
+import { parseMentions, RoomRunner, type EndReason, type Lease, type RoomHost, type RoomTimings, type SendOutcome } from './rooms.ts';
 
 export class CrewError extends Error {
   readonly code: ErrorCode;
@@ -33,13 +34,18 @@ export interface CrewDeps {
   timings?: Partial<Timings>;
 }
 
-interface Timings {
+interface Timings extends RoomTimings {
   handshakeMs: number;
   probeMs: number;
   machinePollMs: number;
   sweepMs: number;
   workingPullMs: number;
   pullSoftDeadlineMs: number;
+  /** 终端占用：发送之后连续这么久没开始干活，视为没送进去（docs/design.md 10.5） */
+  quietMs: number;
+  occTickMs: number;
+  /** DM 暂时投不进去（blocked、超时……）之后多久再试 */
+  retryMs: number;
 }
 
 const DEFAULT_TIMINGS: Timings = {
@@ -49,11 +55,35 @@ const DEFAULT_TIMINGS: Timings = {
   sweepMs: 60_000,
   workingPullMs: 10_000,
   pullSoftDeadlineMs: 10_000,
+  quietMs: 60_000,
+  occTickMs: 5000,
+  retryMs: 3000,
+  singleWaitMs: 10 * 60_000,
+  turnTimeoutMs: 20 * 60_000,
 };
 
 const PULL_BATCH = 10;
 
 type Phase = 'stopped' | 'starting' | 'running';
+
+/** 终端占用：往终端里发过东西、这次执行还没确认结束（docs/design.md 10.5） */
+interface Occupancy {
+  terminal: string;
+  /** 发送时的 turn；看到 turn 超过它且不在干活，才算执行结束 */
+  baseline: number;
+  /** 从什么时候开始一直没在干活（事件流断开期间为 null） */
+  quietSince: number | null;
+  /** 审批附言还没送出：期间的结束事件不算结束 */
+  awaitingNote: boolean;
+  resolve: (r: EndReason) => void;
+  done: Promise<EndReason>;
+}
+
+interface LeaseRequest {
+  roomId: string;
+  at: number;
+  resolve: (lease: Lease | null) => void;
+}
 
 interface Runtime {
   phase: Phase;
@@ -61,11 +91,21 @@ interface Runtime {
   status: HcStatus | null;
   statusMs: number | null;
   turn: number;
+  /** 最近一个 turn 事件自带的状态 */
+  turnState: HcState | null;
   ready: boolean;
   abort: AbortController | null;
-  delivering: boolean;
-  deliverAgain: boolean;
-  pulling: boolean;
+  /** 调度器：正在往终端发一条 DM */
+  sending: boolean;
+  /** 调度器：借给某个群回合 */
+  lease: Lease | null;
+  leaseQueue: LeaseRequest[];
+  /** 调度器冻结（审批附言按键期间） */
+  frozen: number;
+  occ: Occupancy | null;
+  retryAt: number;
+  retryTimer: NodeJS.Timeout | null;
+  pullP: Promise<PullResult> | null;
   pullAgain: boolean;
   workingTimer: NodeJS.Timeout | null;
   waiters: Set<() => void>;
@@ -74,17 +114,28 @@ interface Runtime {
   stuckFiles: Set<string>;
 }
 
+interface PullResult {
+  ok: boolean;
+  /** 软截止到了，还有没拉完的 */
+  more: boolean;
+}
+
 export class Crew {
   readonly bots: BotStore;
   readonly chats: ChatStore;
   readonly approvals: Approvals;
+  readonly rooms: RoomRunner;
   private readonly clock = new VerClock();
   private readonly rt = new Map<string, Runtime>();
   private readonly lifecycle = new KeyedMutex();
   private readonly machines = new Map<string, Machine>();
+  /** 发生在群回合里、或者从群迁到 DM 的审批：它们的附言走专用控制发送 */
+  private readonly controlApprovals = new Set<string>();
+  private readonly leaseOcc = new WeakMap<Lease, Occupancy>();
   private localName = 'local';
   private timers: NodeJS.Timeout[] = [];
   private unsubscribe: (() => void) | null = null;
+  private streamUp = false;
   private readonly t: Timings;
   private readonly log: (msg: string) => void;
   private closed = false;
@@ -101,6 +152,7 @@ export class Crew {
       chat: (c) => d.emit({ type: 'chat.upsert', chat: c }),
     });
     this.approvals = new Approvals(d.hc, d.paths, this.clock, (a) => d.emit({ type: 'approval.upsert', approval: a }));
+    this.rooms = new RoomRunner(this.roomHost(), { singleWaitMs: this.t.singleWaitMs, turnTimeoutMs: this.t.turnTimeoutMs });
   }
 
   // ============ 启动与关闭 ============
@@ -117,19 +169,30 @@ export class Crew {
         if (m.delivery === 'sending') await this.chats.update(m.chatId, m.id, { delivery: 'unknown', deliveryNote: 'Server 重启时投递结果未知，没有自动重发' });
       }
     }
+    for (const roomId of this.chats.rooms()) {
+      for (const m of this.chats.pendingUserMessages(roomId)) {
+        if (m.delivery === 'sending')
+          await this.chats.update(roomId, m.id, { delivery: 'unknown', deliveryNote: 'Server 重启时附言是否送达未知，没有自动重发' });
+      }
+    }
+    await this.rooms.startup();
     await this.pollMachines();
     this.unsubscribe = this.d.hc.subscribe({ crew: '1' }, (e) => void this.onHcEvent(e).catch((err) => this.log(`处理 hc 事件出错：${String(err)}`)));
     this.timers.push(setInterval(() => void this.pollMachines().catch(() => {}), this.t.machinePollMs));
     this.timers.push(setInterval(() => this.sweep(), this.t.sweepMs));
+    this.timers.push(setInterval(() => this.occTick(), this.t.occTickMs));
   }
 
   async close(): Promise<void> {
     this.closed = true;
     for (const t of this.timers) clearInterval(t);
     this.unsubscribe?.();
+    this.rooms.close();
     for (const r of this.rt.values()) {
       r.abort?.abort(new Error('closing'));
       if (r.workingTimer) clearInterval(r.workingTimer);
+      if (r.retryTimer) clearTimeout(r.retryTimer);
+      for (const q of r.leaseQueue.splice(0)) q.resolve(null);
     }
   }
 
@@ -236,12 +299,23 @@ export class Crew {
     } catch (e) {
       throw toCrewError(e);
     }
+    // 打断后 turn 不一定递增：直接解除占用，否则群回合会一直等
+    if (rt.occ) this.releaseOcc(id, 'interrupt');
   }
 
   async deleteBot(id: string): Promise<void> {
     const b = this.mustBot(id);
     const rt = this.runtime(id);
     rt.abort?.abort(new Error('deleted'));
+    // 先从所有群移出（各留 notice），再按 P1 删除
+    for (const roomId of this.chats.rooms()) {
+      const meta = this.chats.roomMeta(roomId);
+      if (!meta?.members.includes(id)) continue;
+      await this.chats.updateRoom(roomId, { members: meta.members.filter((m) => m !== id) });
+      this.rooms.onMembersRemoved(roomId, [id]);
+      await this.chats.appendNotice(roomId, `${b.name} 已被删除，移出了群。`).catch(() => {});
+    }
+    for (const q of rt.leaseQueue.splice(0)) q.resolve(null);
     await this.lifecycle.run(id, async () => {
       this.markStopped(id);
       if (rt.terminal) await this.killQuietly(rt.terminal, true);
@@ -269,9 +343,90 @@ export class Crew {
     }
   }
 
+  // ============ 群（docs/design.md 10.3） ============
+
+  async createRoom(req: CreateRoomRequest & { goal: string }): Promise<Chat> {
+    this.checkMembers(req.members, req.members);
+    const chat = await this.chats.createRoom(req.title, req.goal, req.members);
+    const names = req.members.map((m) => this.bots.get(m)?.name ?? m).join('、');
+    await this.chats.appendNotice(chat.id, `群已创建，成员：${names}。发消息开始讨论，用 @<id> 叫某个成员。`);
+    return this.chats.get(chat.id)!;
+  }
+
+  async updateRoom(id: string, patch: UpdateRoomRequest): Promise<Chat> {
+    const meta = this.mustRoom(id);
+    if (patch.members)
+      this.checkMembers(
+        patch.members,
+        patch.members.filter((m) => !meta.members.includes(m)),
+      );
+    const { removed, added } = await this.chats.updateRoom(id, patch);
+    if (removed.length) this.rooms.onMembersRemoved(id, removed);
+    const name = (b: string) => this.bots.get(b)?.name ?? b;
+    if (added.length) await this.chats.appendNotice(id, `${added.map(name).join('、')} 加入了群（下次讨论开始参与）。`);
+    if (removed.length) await this.chats.appendNotice(id, `${removed.map(name).join('、')} 被移出了群。`);
+    return this.chats.get(id)!;
+  }
+
+  async deleteRoom(id: string): Promise<void> {
+    this.mustRoom(id);
+    this.rooms.onRoomDeleted(id);
+    for (const a of this.approvals.moveChat(id, (botId) => chatIdOf(botId))) {
+      this.controlApprovals.add(a.id);
+      await this.chats.appendNotice(a.chatId, `群已删除，这张审批卡片挪到了这里：${a.title}`).catch(() => {});
+    }
+    await this.chats.archive(id);
+    this.d.emit({ type: 'chat.removed', chatId: id });
+  }
+
+  stopRoom(id: string): Chat {
+    this.mustRoom(id);
+    this.rooms.stop(id);
+    return this.chats.get(id)!;
+  }
+
+  continueRoom(id: string): Chat {
+    this.mustRoom(id);
+    this.rooms.continue(id);
+    return this.chats.get(id)!;
+  }
+
+  async discardPending(id: string): Promise<Chat> {
+    this.mustRoom(id);
+    const pending = this.chats.pendingRequests(id);
+    const last = this.chats.messages(id).at(-1);
+    if (pending.length && last) {
+      await this.chats.markDispatched(id, last.seq);
+      await this.chats.appendNotice(id, `已跳过 ${pending.length} 条待处理的消息，不会发给 bot。`);
+    }
+    return this.chats.get(id)!;
+  }
+
+  /** 群成员：存在、不重复；新加入的必须已升级（docs/design.md 10.10） */
+  private checkMembers(members: string[], joining: string[]): void {
+    for (const m of members) if (!this.bots.get(m)) throw new CrewError('VALIDATION', `没有 bot ${m}`);
+    for (const m of joining) {
+      if (!this.roomsEnabled(this.bots.get(m)!)) throw new CrewError('BOT_OUTDATED', `${this.bots.get(m)!.name} 是旧版本启动的，重启这个 bot 以启用群聊`);
+    }
+  }
+
+  private mustRoom(id: string) {
+    const meta = this.chats.roomMeta(id);
+    if (!meta) throw new CrewError('NOT_FOUND', '没有这个群');
+    return meta;
+  }
+
   // ============ 消息 ============
 
   async sendUserMessage(chatId: string, text: string, clientId: string): Promise<{ message: Message; created: boolean }> {
+    if (this.chats.isRoom(chatId)) {
+      const meta = this.chats.roomMeta(chatId)!;
+      const r = await this.chats.appendUser(chatId, text, clientId, { mentions: parseMentions(text, meta.members, true) });
+      if (r.kind === 'conflict') throw new CrewError('VALIDATION', '同一个 clientId 对应了不同的正文');
+      if (r.kind === 'duplicate') return { message: r.message, created: false };
+      this.rooms.onRequest(chatId);
+      return { message: r.message, created: true };
+    }
     const botId = this.chats.botIdOf(chatId);
     if (!botId) throw new CrewError('NOT_FOUND', '没有这个会话');
     const r = await this.chats.appendUser(chatId, text, clientId);
@@ -295,13 +450,51 @@ export class Crew {
     return { message: r.message, created: true };
   }
 
+  /** 回答决策卡片（docs/design.md 10.7） */
+  async answerNeed(chatId: string, needId: string, req: AnswerNeedRequest): Promise<{ answer: Message; need: Message }> {
+    const room = this.chats.isRoom(chatId);
+    if (!room && !this.chats.botIdOf(chatId)) throw new CrewError('NOT_FOUND', '没有这个会话');
+    const need = this.chats.message(chatId, needId);
+    if (!need || need.type !== 'need' || !need.need) throw new CrewError('NOT_FOUND', '没有这张决策卡片');
+    let option: string | null = null;
+    let text: string;
+    if (req.option !== undefined) {
+      if (!need.need.options.includes(req.option)) throw new CrewError('VALIDATION', '选项不属于这张卡片');
+      option = req.option;
+      text = req.option;
+    } else {
+      text = req.text!.trim();
+    }
+    const asker = need.from.id ?? '';
+    const askerIn = room ? (this.chats.roomMeta(chatId)?.members ?? []).includes(asker) : !!this.bots.get(asker);
+    const r = await this.chats.answerNeed(chatId, needId, { option, text }, req.clientId, !room);
+    if (r.kind === 'conflict') throw new CrewError('VALIDATION', r.reason);
+    if (r.kind === 'stale') throw new CrewError('APPROVAL_STALE', '这张卡片已经回答过了');
+    if (r.kind === 'created') {
+      if (!room) {
+        this.emitBot(asker);
+        this.kick(asker);
+      } else if (askerIn) {
+        this.rooms.onRequest(chatId, asker);
+      } else {
+        await this.chats.appendNotice(chatId, `已记录你的回答；提问的 ${this.bots.get(asker)?.name ?? asker} 已不在群里，不会开始讨论。`);
+      }
+    }
+    return { answer: r.answer, need: r.need };
+  }
+
   async resolveApproval(id: string, optionId: string, note: string | undefined): Promise<Approval> {
+    const pre = this.approvals.get(id);
+    const control = !!pre && !!note?.trim() && (this.chats.isRoom(pre.chatId) || this.controlApprovals.has(id));
+    if (!control) return this.resolvePlain(id, optionId, note);
+    return this.resolveWithNote(pre, optionId, note!);
+  }
+
+  private async resolvePlain(id: string, optionId: string, note: string | undefined): Promise<Approval> {
     const r = await this.approvals.resolve(id, optionId, note);
     if (!r.ok) throw new CrewError(r.code, r.message);
     const a = r.approval;
-    const verdict =
-      a.state === 'resolved' ? `已选择「${r.option.label}」` : a.state === 'expired' ? '提示框已经变了，没有按键（卡片已失效）' : '按键失败，请打开屏幕查看';
-    await this.chats.appendNotice(a.chatId, `审批「${a.title}」：${verdict}`).catch(() => {});
+    await this.chats.appendNotice(a.chatId, `审批「${a.title}」：${verdictOf(a, r.option.label)}`).catch(() => {});
     if (r.note && a.state === 'resolved') {
       // 按键已经成功；说明没能入队只提示，不让整个请求失败
       await this.sendUserMessage(a.chatId, r.note, `note-${a.id}`).catch(async (e) => {
@@ -314,9 +507,66 @@ export class Crew {
     return a;
   }
 
+  /**
+   * 群里的「拒绝并说明」（docs/design.md 10.9）：按键前冻结调度器、让当前回合等附言；按键成功后立即把附言发给审批绑定的终端。
+   * 附言不开启讨论，也不进任何回合提示。
+   */
+  private async resolveWithNote(pre: Approval, optionId: string, note: string): Promise<Approval> {
+    const terminal = this.approvals.terminalOf(pre.id);
+    const rt = this.rt.get(pre.botId);
+    if (!rt || !terminal) return this.resolvePlain(pre.id, optionId, note);
+    rt.frozen++;
+    const occ = rt.occ && rt.occ.terminal === terminal ? rt.occ : null;
+    if (occ) occ.awaitingNote = true;
+    try {
+      const r = await this.approvals.resolve(pre.id, optionId, note);
+      if (!r.ok) throw new CrewError(r.code, r.message);
+      const a = r.approval;
+      await this.chats.appendNotice(a.chatId, `审批「${a.title}」：${verdictOf(a, r.option.label)}`).catch(() => {});
+      if (r.note && a.state === 'resolved') await this.sendApprovalNote(a, r.note, terminal);
+      return a;
+    } finally {
+      if (occ) occ.awaitingNote = false;
+      rt.frozen--;
+      this.checkOcc(pre.botId);
+      this.kick(pre.botId);
+    }
+  }
+
+  private async sendApprovalNote(a: Approval, note: string, terminal: string): Promise<void> {
+    const b = this.bots.get(a.botId);
+    const rt = this.rt.get(a.botId);
+    if (!b || !rt || !this.chats.has(a.chatId)) return;
+    const added = await this.chats.appendUser(a.chatId, note, `note-${a.id}`, { replyTo: `approval:${a.id}`, delivery: 'sending' });
+    if (added.kind !== 'created') return;
+    const msg = added.message;
+    if (rt.terminal !== terminal || rt.phase === 'stopped') {
+      await this.chats.update(a.chatId, msg.id, { delivery: 'failed', deliveryNote: 'bot 已重启，说明没有送出' });
+      await this.chats.appendNotice(a.chatId, `${b.name} 已重启，说明没有送出，请直接发消息。`).catch(() => {});
+      return;
+    }
+    // 回合标记不变：附言之后 bot 在群里说的话仍算这个回合
+    const occ = this.occupy(a.botId, rt, terminal, rt.turn);
+    await this.persistLastSend(a.botId, occ);
+    try {
+      const sent = await this.d.hc.send(terminal, approvalNotePrompt(b, a.chatId, a.title, note));
+      occ.baseline = Math.max(occ.baseline, sent.turn);
+      await this.persistLastSend(a.botId, occ);
+      await this.chats.update(a.chatId, msg.id, { delivery: 'delivered' });
+    } catch (e) {
+      const kind = e instanceof HcError ? e.kind : 'error';
+      const definite = ['blocked', 'unavailable', 'status_mismatch', 'finished', 'not_found'].includes(kind);
+      await this.chats.update(a.chatId, msg.id, {
+        delivery: definite ? 'failed' : 'unknown',
+        deliveryNote: definite ? `说明没有送出（${kind}）` : `说明是否送达未知（${kind}），没有自动重发`,
+      });
+      await this.chats.appendNotice(a.chatId, `你的说明${definite ? '没有送出' : '是否送达未知'}（${kind}），需要的话请直接发消息。`).catch(() => {});
+    }
+  }
+
   /** /bot/notify：bot 说 outbox 里有新消息 */
   notify(botId: string): void {
-    void this.pull(botId);
+    this.pull(botId);
   }
 
   // ============ 内部：启动与握手 ============
@@ -330,6 +580,7 @@ export class Crew {
     // 旧终端地址作废：对账看到它不在了不该把这次启动判成「已结束」
     rt.terminal = null;
     rt.status = null;
+    if (rt.occ) this.releaseOcc(id, 'gone');
     this.emitBot(id);
     const chatId = chatIdOf(id);
     try {
@@ -347,9 +598,10 @@ export class Crew {
         await this.d.hc.rm(t.address).catch(() => {});
       }
       const token = newToken();
-      await this.bots.update(id, { tokenHash: hashToken(token) });
+      await this.bots.update(id, { tokenHash: hashToken(token), lastSend: null });
       const home = await this.d.ops.home(b.machine);
       await this.d.ops.installExecutable(b.machine, `${home}/.crew/bin/crew`, this.d.cliScript);
+      await this.d.ops.writeText(b.machine, turnMarkerPath(home, id), '').catch(() => {});
       const term = await this.d.hc.run({
         on: b.machine,
         cwd: b.cwd,
@@ -373,13 +625,13 @@ export class Crew {
       const briefTurn = sent.turn;
       // 3. 等 turn 变大且回到 idle/done
       await this.waitFor(id, (r) => r.turn > briefTurn && isQuiet(r.status), deadline, abort.signal);
-      await this.bots.update(id, { briefedTerminal: term.address });
+      await this.bots.update(id, { briefedTerminal: term.address, briefVersion: BRIEF_VERSION });
       rt.ready = true;
       rt.phase = 'running';
       this.emitBot(id);
       await this.chats.appendNotice(chatId, `${b.name} 已就绪${b.machine ? `（${b.machine}）` : ''}`);
       this.kick(id);
-      void this.pull(id);
+      this.pull(id);
     } catch (e) {
       if (abort.signal.aborted) return;
       const reason = e instanceof HcError ? `${e.kind}：${e.message}` : e instanceof Error ? e.message : String(e);
@@ -434,8 +686,9 @@ export class Crew {
     });
   }
 
-  // ============ 内部：投递 ============
+  // ============ 内部：调度器（DM 投递 + 群回合租约，docs/design.md 10.5） ============
 
+  /** 能不能往终端里发 DM（P1 规则） */
   private canDeliver(id: string): boolean {
     const b = this.bots.get(id);
     const rt = this.rt.get(id);
@@ -446,84 +699,323 @@ export class Crew {
     return true;
   }
 
-  private kick(id: string): void {
+  /** 能不能把终端借给群回合：DM 的条件 + 终端没有未结束的执行 + 不在干活（status 为 null 也可以：回合结束后常见） */
+  private canLease(id: string): boolean {
+    const b = this.bots.get(id);
     const rt = this.rt.get(id);
-    if (!rt) return;
-    if (rt.delivering) {
-      rt.deliverAgain = true;
-      return;
-    }
-    rt.delivering = true;
-    void this.deliverLoop(id)
-      .catch((e) => this.log(`投递 ${id} 出错：${e instanceof Error ? e.message : String(e)}`))
-      .finally(() => {
-        rt.delivering = false;
-        if (rt.deliverAgain) {
-          rt.deliverAgain = false;
-          this.kick(id);
-        }
-      });
+    if (!b || !rt) return false;
+    if (!rt.ready || rt.phase !== 'running' || !rt.terminal || rt.occ) return false;
+    if (b.machine && !this.machines.get(b.machine)?.online) return false;
+    const st = rt.status?.state;
+    return st !== 'working' && st !== 'blocked';
   }
 
-  private async deliverLoop(id: string): Promise<void> {
-    const chatId = chatIdOf(id);
-    while (!this.closed && this.canDeliver(id)) {
-      const next = this.chats.pendingUserMessages(chatId).find((m) => m.delivery === 'queued');
-      if (!next) return;
-      const b = this.mustBot(id);
-      const rt = this.runtime(id);
-      const term = rt.terminal!;
-      await this.chats.update(chatId, next.id, { delivery: 'sending' });
-      let outcome: { delivery: 'delivered' | 'queued' | 'failed' | 'unknown'; note?: string };
-      let kind = '';
-      try {
-        await this.d.hc.send(term, wrapUserMessage(b, next.id, next.text));
-        outcome = { delivery: 'delivered' };
-      } catch (e) {
-        kind = e instanceof HcError ? e.kind : 'error';
-        if (kind === 'blocked' || kind === 'unavailable' || kind === 'status_mismatch' || kind === 'timeout') outcome = { delivery: 'queued' };
-        else if (kind === 'finished' || kind === 'not_found') outcome = { delivery: 'failed', note: '终端已结束，请重新启动 bot 后重发' };
-        // 连接断了等情况：结果未知，不重发
-        else outcome = { delivery: 'unknown', note: `投递结果未知（${kind}），没有自动重发` };
-      }
-      // 送的这段时间里 bot 可能被删除（会话已归档）
-      if (!this.chats.has(chatId)) return;
-      await this.chats.update(chatId, next.id, { delivery: outcome.delivery, ...(outcome.note ? { deliveryNote: outcome.note } : {}) });
-      this.emitBot(id);
-      if (outcome.delivery === 'delivered') continue;
-      if (kind === 'unavailable') void this.pollMachines();
-      // 只有发送时的那个终端仍是当前终端，才把 bot 判成停止（期间可能已经停止后重新启动）
-      if (outcome.delivery === 'failed' && this.rt.get(id) === rt && rt.terminal === term) this.markStopped(id);
+  private kick(id: string): void {
+    this.pump(id);
+  }
+
+  /** 取下一个工作项：DM 和群租约请求按到达先后（FIFO） */
+  private pump(id: string): void {
+    const rt = this.rt.get(id);
+    if (!rt || this.closed || rt.sending || rt.lease || rt.frozen > 0) return;
+    if (Date.now() < rt.retryAt) return;
+    const dm = this.chats.pendingUserMessages(chatIdOf(id)).find((m) => m.delivery === 'queued');
+    const req = rt.leaseQueue[0];
+    if (dm && (!req || Date.parse(dm.ts) <= req.at)) {
+      if (!this.canDeliver(id)) return;
+      rt.sending = true;
+      void this.deliverOne(id, dm)
+        .catch((e) => this.log(`投递 ${id} 出错：${e instanceof Error ? e.message : String(e)}`))
+        .finally(() => {
+          rt.sending = false;
+          this.pump(id);
+        });
       return;
     }
+    if (req && this.canLease(id)) {
+      rt.leaseQueue.shift();
+      const lease: Lease = { botId: id, roomId: req.roomId, terminal: rt.terminal! };
+      rt.lease = lease;
+      req.resolve(lease);
+    }
+  }
+
+  private retryLater(id: string, rt: Runtime): void {
+    rt.retryAt = Date.now() + this.t.retryMs;
+    if (rt.retryTimer) clearTimeout(rt.retryTimer);
+    rt.retryTimer = setTimeout(() => {
+      rt.retryTimer = null;
+      rt.retryAt = 0;
+      this.pump(id);
+    }, this.t.retryMs);
+    rt.retryTimer.unref?.();
+  }
+
+  private async deliverOne(id: string, next: Message): Promise<void> {
+    const chatId = chatIdOf(id);
+    const b = this.mustBot(id);
+    const rt = this.runtime(id);
+    const term = rt.terminal!;
+    await this.chats.update(chatId, next.id, { delivery: 'sending' });
+    const occ = this.occupy(id, rt, term, rt.turn);
+    await this.persistLastSend(id, occ);
+    let outcome: { delivery: 'delivered' | 'queued' | 'failed' | 'unknown'; note?: string };
+    let kind = '';
+    try {
+      const sent = await this.d.hc.send(term, wrapUserMessage(b, next.id, this.deliveryText(chatId, next)));
+      occ.baseline = Math.max(occ.baseline, sent.turn);
+      await this.persistLastSend(id, occ);
+      outcome = { delivery: 'delivered' };
+    } catch (e) {
+      kind = e instanceof HcError ? e.kind : 'error';
+      if (kind === 'blocked' || kind === 'unavailable' || kind === 'status_mismatch' || kind === 'timeout') outcome = { delivery: 'queued' };
+      else if (kind === 'finished' || kind === 'not_found') outcome = { delivery: 'failed', note: '终端已结束，请重新启动 bot 后重发' };
+      // 连接断了等情况：结果未知，不重发
+      else outcome = { delivery: 'unknown', note: `投递结果未知（${kind}），没有自动重发` };
+      // 明确没送进去：这次发送不算占用
+      if ((outcome.delivery === 'queued' || outcome.delivery === 'failed') && rt.occ === occ && kind !== 'timeout') this.releaseOcc(id, 'quiet');
+    }
+    // 送的这段时间里 bot 可能被删除（会话已归档）
+    if (!this.chats.has(chatId)) return;
+    await this.chats.update(chatId, next.id, { delivery: outcome.delivery, ...(outcome.note ? { deliveryNote: outcome.note } : {}) });
+    this.emitBot(id);
+    if (outcome.delivery === 'delivered') return;
+    if (kind === 'unavailable') void this.pollMachines();
+    if (outcome.delivery === 'queued') this.retryLater(id, rt);
+    // 只有发送时的那个终端仍是当前终端，才把 bot 判成停止（期间可能已经停止后重新启动）
+    if (outcome.delivery === 'failed' && this.rt.get(id) === rt && rt.terminal === term) this.markStopped(id);
+  }
+
+  /** DM 里回答决策卡片的消息：带上问题，bot 才知道在回答什么 */
+  private deliveryText(chatId: string, m: Message): string {
+    if (!m.replyTo) return m.text;
+    const need = this.chats.message(chatId, m.replyTo);
+    if (need?.type !== 'need' || !need.need) return m.text;
+    return `（回答你的决策卡片 ${encLine(need.need.question)}）\n${m.text}`;
+  }
+
+  // ---- 终端占用 ----
+
+  private occupy(id: string, rt: Runtime, terminal: string, baseline: number): Occupancy {
+    if (rt.occ && rt.occ.terminal === terminal) {
+      rt.occ.quietSince = null;
+      return rt.occ;
+    }
+    if (rt.occ) this.releaseOcc(id, 'gone');
+    let resolve!: (r: EndReason) => void;
+    const done = new Promise<EndReason>((r) => (resolve = r));
+    const occ: Occupancy = { terminal, baseline, quietSince: null, awaitingNote: false, resolve, done };
+    rt.occ = occ;
+    return occ;
+  }
+
+  private releaseOcc(id: string, reason: EndReason): void {
+    const rt = this.rt.get(id);
+    const o = rt?.occ;
+    if (!rt || !o) return;
+    rt.occ = null;
+    o.resolve(reason);
+    if (this.bots.get(id)?.lastSend) void this.persistLastSend(id, null);
+    this.pump(id);
+  }
+
+  private async persistLastSend(id: string, occ: Occupancy | null): Promise<void> {
+    if (!this.bots.get(id)) return;
+    await this.bots
+      .update(id, { lastSend: occ ? { terminal: occ.terminal, baseline: occ.baseline } : null })
+      .catch((e) => this.log(`写 lastSend 失败：${String(e)}`));
+  }
+
+  /** 看占用能不能解除（turn 事件、状态变化、定时） */
+  private checkOcc(id: string): void {
+    const rt = this.rt.get(id);
+    const o = rt?.occ;
+    if (!rt || !o) return;
+    if (rt.phase === 'stopped' || rt.terminal !== o.terminal) return this.releaseOcc(id, 'gone');
+    if (o.awaitingNote) return;
+    const st = rt.status?.state;
+    const busy = st === 'working' || st === 'blocked';
+    if (rt.turn > o.baseline && !busy && rt.turnState !== 'working' && rt.turnState !== 'blocked') return this.releaseOcc(id, 'turn');
+    if (busy || !this.streamUp) {
+      o.quietSince = null;
+      return;
+    }
+    if (o.quietSince === null) o.quietSince = Date.now();
+    else if (Date.now() - o.quietSince >= this.t.quietMs && rt.turn <= o.baseline) this.releaseOcc(id, 'quiet');
+  }
+
+  private occTick(): void {
+    for (const id of this.rt.keys()) this.checkOcc(id);
+  }
+
+  // ---- 群回合用的接口 ----
+
+  private roomHost(): RoomHost {
+    return {
+      chats: this.chats,
+      bot: (id) => this.bots.get(id),
+      tryLease: (botId, roomId) => {
+        const rt = this.rt.get(botId);
+        if (!rt || rt.sending || rt.lease || rt.frozen > 0 || rt.leaseQueue.length > 0) return null;
+        if (this.chats.pendingUserMessages(chatIdOf(botId)).some((m) => m.delivery === 'queued')) return null;
+        if (!this.canLease(botId)) return null;
+        const lease: Lease = { botId, roomId, terminal: rt.terminal! };
+        rt.lease = lease;
+        return lease;
+      },
+      acquireLease: (botId, roomId, signal) =>
+        new Promise<Lease | null>((resolve) => {
+          const rt = this.rt.get(botId);
+          if (!rt || signal.aborted) return resolve(null);
+          const req: LeaseRequest = {
+            roomId,
+            at: Date.now(),
+            resolve: (l) => {
+              signal.removeEventListener('abort', onAbort);
+              resolve(l);
+            },
+          };
+          const onAbort = () => {
+            const i = rt.leaseQueue.indexOf(req);
+            if (i >= 0) {
+              rt.leaseQueue.splice(i, 1);
+              req.resolve(null);
+            }
+          };
+          signal.addEventListener('abort', onAbort, { once: true });
+          rt.leaseQueue.push(req);
+          this.pump(botId);
+        }),
+      releaseLease: (lease) => {
+        const rt = this.rt.get(lease.botId);
+        if (rt?.lease !== lease) return;
+        rt.lease = null;
+        this.emitBot(lease.botId);
+        this.pump(lease.botId);
+      },
+      flushOutbox: (botId) => this.flushOutbox(botId),
+      setTurnMarker: async (botId, content) => {
+        const b = this.bots.get(botId);
+        if (!b) return false;
+        try {
+          const home = await this.d.ops.home(b.machine);
+          await this.d.ops.writeText(b.machine, turnMarkerPath(home, botId), content ? `${content}\n` : '');
+          return true;
+        } catch (e) {
+          this.log(`写回合标记失败（${botId}）：${String(e)}`);
+          return false;
+        }
+      },
+      sendTurn: (lease, text) => this.sendTurn(lease, text),
+      waitTurnEnd: (lease, deadline, signal) => this.waitTurnEnd(lease, deadline, signal),
+      notice: async (chatId, text) => {
+        await this.chats.appendNotice(chatId, text).catch(() => {});
+      },
+      log: (m) => this.log(m),
+    };
+  }
+
+  private async sendTurn(lease: Lease, text: string): Promise<SendOutcome> {
+    const id = lease.botId;
+    const rt = this.rt.get(id);
+    if (!rt || rt.lease !== lease || rt.terminal !== lease.terminal || rt.phase !== 'running') return { kind: 'failed', reason: 'bot 已停止' };
+    // 占用在发送之前预留；结果未知时 baseline 用发送之前的 turn
+    const occ = this.occupy(id, rt, lease.terminal, rt.turn);
+    this.leaseOcc.set(lease, occ);
+    await this.persistLastSend(id, occ);
+    this.emitBot(id);
+    try {
+      const sent = await this.d.hc.send(lease.terminal, text);
+      occ.baseline = Math.max(occ.baseline, sent.turn);
+      await this.persistLastSend(id, occ);
+      return { kind: 'sent' };
+    } catch (e) {
+      const kind = e instanceof HcError ? e.kind : 'error';
+      if (['blocked', 'unavailable', 'status_mismatch', 'finished', 'not_found'].includes(kind)) {
+        if (rt.occ === occ) this.releaseOcc(id, 'quiet');
+        if (kind === 'unavailable') void this.pollMachines();
+        return { kind: 'failed', reason: kind };
+      }
+      return { kind: 'unknown' };
+    }
+  }
+
+  private waitTurnEnd(lease: Lease, deadline: number, signal: AbortSignal): Promise<EndReason | 'timeout' | 'aborted'> {
+    const occ = this.leaseOcc.get(lease);
+    if (!occ) return Promise.resolve('gone');
+    this.checkOcc(lease.botId);
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => finish('timeout'), Math.max(0, deadline - Date.now()));
+      const onAbort = () => finish('aborted');
+      const finish = (r: EndReason | 'timeout' | 'aborted') => {
+        clearTimeout(timer);
+        signal.removeEventListener('abort', onAbort);
+        resolve(r);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void occ.done.then(finish);
+    });
   }
 
   // ============ 内部：outbox 拉取（唯一入库路径） ============
 
-  private async pull(id: string): Promise<void> {
+  /** 后台拉取：已有拉取在跑就让它结束后再来一次 */
+  private pull(id: string): void {
     const rt = this.rt.get(id);
-    const b = this.bots.get(id);
-    if (!rt || !b || this.closed) return;
-    if (b.machine && !this.machines.get(b.machine)?.online) return;
-    if (rt.pulling) {
+    if (!rt || this.closed) return;
+    if (rt.pullP) {
       rt.pullAgain = true;
       return;
     }
-    rt.pulling = true;
+    rt.pullAgain = false;
+    void this.runPull(id).then((r) => {
+      if ((r.more || rt.pullAgain) && this.rt.get(id) === rt) this.pull(id);
+    });
+  }
+
+  private runPull(id: string): Promise<PullResult> {
+    const rt = this.rt.get(id)!;
+    const p: Promise<PullResult> = this.pullPass(id).finally(() => {
+      if (rt.pullP === p) rt.pullP = null;
+    });
+    rt.pullP = p;
+    return p;
+  }
+
+  /** 拉取屏障（docs/design.md 10.6）：等进行中的拉取结束，再完整跑一次在此之后开始的扫描（含续批） */
+  async flushOutbox(id: string): Promise<boolean> {
+    const rt = this.rt.get(id);
+    if (!rt) return false;
+    for (let i = 0; i < 100; i++) {
+      while (rt.pullP) await rt.pullP.catch(() => {});
+      const r = await this.runPull(id);
+      if (!r.ok) return false;
+      if (!r.more) return true;
+    }
+    return false;
+  }
+
+  private async pullPass(id: string): Promise<PullResult> {
+    const rt = this.rt.get(id);
+    const b = this.bots.get(id);
+    if (!rt || !b || this.closed) return { ok: false, more: false };
+    if (b.machine && !this.machines.get(b.machine)?.online) return { ok: false, more: false };
     const started = Date.now();
     try {
       const home = await this.d.ops.home(b.machine);
       const dir = outboxDir(home, id);
       const files = (await this.d.ops.listFiles(b.machine, dir)).filter((f) => OUTBOX_FILE.test(f) && !rt.stuckFiles.has(f)).sort();
-      outer: for (let i = 0; i < files.length; i += PULL_BATCH) {
+      for (let i = 0; i < files.length; i += PULL_BATCH) {
         const done: string[] = [];
         for (const f of files.slice(i, i + PULL_BATCH)) {
           // bot 被删除：不再碰它的目录（否则 rejected/ 会被重新建出来）
-          if (this.closed || this.bots.get(id) !== b) break outer;
-          if (Date.now() - started > this.t.pullSoftDeadlineMs) {
-            rt.pullAgain = true;
+          if (this.closed || !this.bots.get(id)) {
             await this.d.ops.removeFiles(b.machine, done);
-            break outer;
+            return { ok: false, more: false };
+          }
+          if (Date.now() - started > this.t.pullSoftDeadlineMs) {
+            await this.d.ops.removeFiles(b.machine, done);
+            return { ok: true, more: true };
           }
           const full = `${dir}/${f}`;
           const r = await this.d.ops.readText(b.machine, full);
@@ -538,30 +1030,80 @@ export class Crew {
             await this.rejectFile(b, rt, f, full, p.reason);
             continue;
           }
-          if (this.bots.get(id) !== b) break outer;
-          if (p.chat !== chatIdOf(id) || !this.chats.has(p.chat)) {
-            await this.rejectFile(b, rt, f, full, `会话 ${p.chat} 不属于这个 bot`);
-            continue;
-          }
-          const res = await this.chats.appendBot(p.chat, id, botMsgId, p.ts, p.text);
-          if (res.kind === 'conflict') await this.chats.appendNotice(p.chat, `收到一条 id 重复但内容不同的消息（${botMsgId}），已保留先到的那条`);
-          done.push(full);
+          if (!this.bots.get(id)) break;
+          const out = await this.ingest(id, botMsgId, p, rt, f, full);
+          if (out === 'done') done.push(full);
         }
         await this.d.ops.removeFiles(b.machine, done);
       }
+      return { ok: true, more: false };
     } catch (e) {
       this.log(`拉取 ${id} 的 outbox 失败：${e instanceof Error ? e.message : String(e)}`);
-    } finally {
-      rt.pulling = false;
-      if (rt.pullAgain) {
-        rt.pullAgain = false;
-        void this.pull(id);
-      }
+      return { ok: false, more: false };
     }
   }
 
+  /** 一条 outbox 消息入库（docs/design.md 10.4）。返回 done（可以删文件）或 handled（已移走） */
+  private async ingest(
+    id: string,
+    botMsgId: string,
+    p: Extract<ParsedOutbox, { ok: true }>,
+    rt: Runtime,
+    f: string,
+    full: string,
+  ): Promise<'done' | 'handled'> {
+    const b = this.bots.get(id)!;
+    const dm = chatIdOf(id);
+    const fields = (extra: Partial<BotMessageFields> = {}): BotMessageFields => ({
+      type: p.type === 'need' ? 'need' : 'text',
+      text: p.text,
+      ...(p.type === 'need' ? { need: { question: p.text, options: p.options } } : {}),
+      ...extra,
+    });
+    const toDm = async (extra: Partial<BotMessageFields> = {}) => {
+      if (p.type === 'pass') return 'done' as const;
+      if (!this.chats.has(dm)) {
+        await this.rejectFile(b, rt, f, full, `会话 ${dm} 不存在`);
+        return 'handled' as const;
+      }
+      const res = await this.chats.appendBot(dm, id, botMsgId, p.ts, fields(extra));
+      if (res.kind === 'conflict') await this.chats.appendNotice(dm, `收到一条 id 重复但内容不同的消息（${botMsgId}），已保留先到的那条`);
+      return 'done' as const;
+    };
+
+    if (p.chat === dm) return toDm();
+
+    const meta = this.chats.roomMeta(p.chat);
+    if (meta && meta.members.includes(id)) {
+      if (p.type === 'pass') return 'done';
+      const cls = this.rooms.classify(p.chat, id, p.turn);
+      if (cls.overCap) {
+        await this.d.ops.reject(b.machine, full).catch(() => rt.stuckFiles.add(f));
+        if (this.rooms.noteOverCap(p.chat)) await this.chats.appendNotice(p.chat, `${b.name} 这个回合发言太多，之后的消息已移到 rejected/。`).catch(() => {});
+        return 'handled';
+      }
+      const res = await this.chats.appendBot(
+        p.chat,
+        id,
+        botMsgId,
+        p.ts,
+        fields({
+          mentions: parseMentions(p.text, meta.members, false),
+          ...(p.turn ? { turn: { ...p.turn, current: cls.current } } : {}),
+        }),
+      );
+      if (res.kind === 'created') this.rooms.onIngested(p.chat, res.message);
+      if (res.kind === 'conflict') await this.chats.appendNotice(p.chat, `收到 ${b.name} 一条 id 重复但内容不同的消息（${botMsgId}），已保留先到的那条`);
+      return 'done';
+    }
+    // 曾经所在的群（已退出 / 已删除）：转进它的 DM，不丢
+    if (isRoomId(p.chat) && this.chats.wasMember(p.chat, id)) return toDm({ redirectedFrom: p.chat });
+    await this.rejectFile(b, rt, f, full, `会话 ${p.chat} 不属于这个 bot`);
+    return 'handled';
+  }
+
   private async rejectFile(b: StoredBot, rt: Runtime, name: string, full: string, reason: string): Promise<void> {
-    if (this.bots.get(b.id) !== b) return;
+    if (!this.bots.get(b.id)) return;
     try {
       await this.d.ops.reject(b.machine, full);
       await this.chats.appendNotice(chatIdOf(b.id), `bot 的一条消息无法读取，已移到 rejected/：${reason}`);
@@ -579,7 +1121,14 @@ export class Crew {
   private async onHcEvent(e: HcEvent): Promise<void> {
     switch (e.type) {
       case 'snapshot':
+        this.streamUp = true;
+        // 重连后 60 秒安静计时从头开始
+        for (const r of this.rt.values()) if (r.occ) r.occ.quietSince = null;
         await this.reconcile(e.terminals, null);
+        return;
+      case 'stream_down':
+        this.streamUp = false;
+        for (const r of this.rt.values()) if (r.occ) r.occ.quietSince = null;
         return;
       case 'created':
         return;
@@ -592,8 +1141,10 @@ export class Crew {
         const id = this.botByTerminal(e.address);
         if (!id) return;
         const rt = this.runtime(id);
+        if (e.turn >= rt.turn) rt.turnState = e.state;
         rt.turn = Math.max(rt.turn, e.turn);
         this.notifyWaiters(id);
+        this.checkOcc(id);
         return;
       }
       case 'finished':
@@ -603,7 +1154,7 @@ export class Crew {
         const rt = this.runtime(id);
         const wasRunning = rt.phase !== 'stopped';
         this.markStopped(id);
-        void this.pull(id);
+        this.pull(id);
         if (wasRunning) {
           const how = e.type === 'lost' ? '终端丢失' : `终端已结束${e.exitCode !== null ? `（退出码 ${e.exitCode}）` : ''}`;
           await this.chats.appendNotice(chatIdOf(id), `${how}。可以点「启动」重新开始。`);
@@ -621,6 +1172,11 @@ export class Crew {
     const prev = rt.status;
     rt.status = status;
     rt.statusMs = statusMs;
+    // 群回合的阶段先更新，再去读屏建卡（建卡要等读屏）
+    if (rt.lease?.onPhase) {
+      if (status?.state === 'blocked') rt.lease.onPhase('blocked');
+      else if (status?.state === 'working') rt.lease.onPhase('working');
+    }
     const term = rt.terminal;
     if (term) {
       if (status?.state === 'blocked') {
@@ -628,13 +1184,19 @@ export class Crew {
           this.log(`建审批卡片失败：${String(err)}`);
           return null;
         });
-        if (a) await this.chats.appendNotice(chatIdOf(id), a.kind === 'auth' ? a.title : `需要你审批：${a.title}`);
+        if (a) {
+          if (this.chats.isRoom(a.chatId)) this.controlApprovals.add(a.id);
+          await this.chats.appendNotice(a.chatId, a.kind === 'auth' ? a.title : `${this.bots.get(id)?.name ?? id} 需要你审批：${a.title}`).catch(() => {});
+        }
       } else if (prev?.state === 'blocked' || (prev === null && status !== null)) {
         this.approvals.expireFor(term);
       }
     }
+    // 发送之后变成 error（API 出错等）：这次执行结束了
+    if (status?.state === 'error' && prev?.state !== 'error' && rt.occ) this.releaseOcc(id, 'error');
     this.syncWorkingTimer(id);
-    if (isQuiet(status) || status === null) void this.pull(id);
+    if (isQuiet(status) || status === null) this.pull(id);
+    this.checkOcc(id);
     this.notifyWaiters(id);
     this.emitBot(id);
     this.kick(id);
@@ -676,15 +1238,15 @@ export class Crew {
         await this.syncApprovals(b.id, t);
         this.emitBot(b.id);
         this.kick(b.id);
-        void this.pull(b.id);
+        this.pull(b.id);
       } else if (rt.phase === 'starting' && rt.terminal) {
         // 启动中终端没了（断线期间错过了 finished）：让握手立即失败，而不是等满超时
         this.markStopped(b.id);
       } else if (rt.phase === 'running') {
         this.markStopped(b.id);
-        void this.pull(b.id);
+        this.pull(b.id);
       } else if (rt.phase === 'stopped') {
-        void this.pull(b.id);
+        this.pull(b.id);
       }
     }
   }
@@ -732,12 +1294,13 @@ export class Crew {
   }
 
   private sweep(): void {
-    for (const b of this.bots.all()) void this.pull(b.id);
+    for (const b of this.bots.all()) this.pull(b.id);
   }
 
   private async cleanupRemote(machine: string | null, botId: string): Promise<void> {
     const home = await this.d.ops.home(machine);
     await this.d.ops.removeDir(machine, outboxDir(home, botId));
+    await this.d.ops.removeFiles(machine, [turnMarkerPath(home, botId)]);
   }
 
   // ============ 内部：小工具 ============
@@ -750,25 +1313,32 @@ export class Crew {
     rt.turn = t.turn;
     this.syncWorkingTimer(id);
     this.notifyWaiters(id);
+    this.checkOcc(id);
   }
 
   /** 接回一个握手完成过的活终端：直接进入 running，补建审批卡片，补投递和拉取 */
   private adopt(id: string, t: HcTerminal): void {
     const rt = this.runtime(id);
+    const b = this.bots.get(id);
     this.applyTerminal(id, t);
     rt.phase = 'running';
     rt.ready = true;
+    // 重启前发过东西、或者无法确认空闲：先算占用（docs/design.md 10.5）
+    const last = b?.lastSend && b.lastSend.terminal === t.address ? b.lastSend : null;
+    if (!rt.occ && (last || !t.status || t.status.state === 'working' || t.status.state === 'blocked')) {
+      this.occupy(id, rt, t.address, last ? last.baseline : t.turn);
+    }
     void this.syncApprovals(id, t);
     this.emitBot(id);
     this.kick(id);
-    void this.pull(id);
+    this.pull(id);
   }
 
   private async syncApprovals(id: string, t: HcTerminal): Promise<void> {
     if (t.status?.state === 'blocked') {
       if (!this.approvals.pendingFor(t.address)) {
         const a = await this.approvals.onBlocked(this.blockedCtx(id, t.status.kind ?? null)).catch(() => null);
-        if (a) await this.chats.appendNotice(chatIdOf(id), a.kind === 'auth' ? a.title : `需要你审批：${a.title}`).catch(() => {});
+        if (a) await this.chats.appendNotice(a.chatId, a.kind === 'auth' ? a.title : `需要你审批：${a.title}`).catch(() => {});
       }
     } else if (t.status !== null) {
       this.approvals.expireFor(t.address);
@@ -779,7 +1349,7 @@ export class Crew {
   private syncWorkingTimer(id: string): void {
     const rt = this.runtime(id);
     if (rt.phase !== 'stopped' && rt.status?.state === 'working') {
-      if (!rt.workingTimer) rt.workingTimer = setInterval(() => void this.pull(id), this.t.workingPullMs);
+      if (!rt.workingTimer) rt.workingTimer = setInterval(() => this.pull(id), this.t.workingPullMs);
     } else if (rt.workingTimer) {
       clearInterval(rt.workingTimer);
       rt.workingTimer = null;
@@ -796,6 +1366,7 @@ export class Crew {
       clearInterval(rt.workingTimer);
       rt.workingTimer = null;
     }
+    if (rt.occ) this.releaseOcc(id, 'gone');
     this.approvals.dropBot(id);
     this.notifyWaiters(id);
     this.emitBot(id);
@@ -806,12 +1377,14 @@ export class Crew {
     if (alsoRm) await this.d.hc.rm(terminal).catch(() => {});
   }
 
+  /** 审批归属：正持有某个群的回合租约 → 那个群；否则 DM（docs/design.md 10.9） */
   private blockedCtx(id: string, kind: string | null) {
     const b = this.mustBot(id);
     const rt = this.runtime(id);
+    const room = rt.lease && this.chats.isRoom(rt.lease.roomId) ? rt.lease.roomId : null;
     return {
       botId: id,
-      chatId: chatIdOf(id),
+      chatId: room ?? chatIdOf(id),
       terminal: rt.terminal!,
       machineLabel: b.machine ?? this.localName,
       statusMs: kind === null && rt.status === null ? null : rt.statusMs,
@@ -838,11 +1411,17 @@ export class Crew {
       status: null,
       statusMs: null,
       turn: 0,
+      turnState: null,
       ready: false,
       abort: null,
-      delivering: false,
-      deliverAgain: false,
-      pulling: false,
+      sending: false,
+      lease: null,
+      leaseQueue: [],
+      frozen: 0,
+      occ: null,
+      retryAt: 0,
+      retryTimer: null,
+      pullP: null,
       pullAgain: false,
       workingTimer: null,
       waiters: new Set(),
@@ -863,6 +1442,10 @@ export class Crew {
     return b;
   }
 
+  private roomsEnabled(b: StoredBot): boolean {
+    return (b.briefVersion ?? 0) >= BRIEF_VERSION;
+  }
+
   private emitBot(id: string): void {
     const b = this.bots.get(id);
     const rt = this.rt.get(id);
@@ -876,7 +1459,7 @@ export class Crew {
     const machineOnline = b.machine === null || this.machines.get(b.machine)?.online === true;
     let state: BotState;
     if (rt.phase === 'stopped') state = 'stopped';
-    else if (rt.status === null) state = rt.terminal && this.approvals.pendingFor(rt.terminal) ? 'blocked' : 'starting';
+    else if (rt.status === null) state = rt.terminal && this.approvals.pendingFor(rt.terminal) ? 'blocked' : rt.ready ? 'idle' : 'starting';
     else state = rt.status.state;
     if (rt.phase === 'starting' && !rt.ready && state !== 'blocked') state = 'starting';
     const pendingApproval = rt.terminal ? this.approvals.pendingFor(rt.terminal) : null;
@@ -900,6 +1483,7 @@ export class Crew {
         queued,
       },
       createdAt: b.createdAt,
+      roomsEnabled: this.roomsEnabled(b),
       ver: rt.ver,
     };
   }
@@ -907,6 +1491,10 @@ export class Crew {
 
 function isQuiet(s: HcStatus | null): boolean {
   return s?.state === 'idle' || s?.state === 'done';
+}
+
+function verdictOf(a: Approval, label: string): string {
+  return a.state === 'resolved' ? `已选择「${label}」` : a.state === 'expired' ? '提示框已经变了，没有按键（卡片已失效）' : '按键失败，请打开屏幕查看';
 }
 
 /** hc 的错误转成 API 错误码 */

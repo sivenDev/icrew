@@ -3,7 +3,11 @@ import { z } from 'zod';
 
 /** bot id：终端名 `crew-<id>` 不能超过 32 个字符。 */
 export const BotId = z.string().regex(/^[a-z0-9][a-z0-9-]{0,26}$/, 'bot id 只能用小写字母、数字和 -，最长 27 个字符');
-export const ChatId = z.string().regex(/^dm-[a-z0-9][a-z0-9-]{0,26}$/);
+export const DmChatId = z.string().regex(/^dm-[a-z0-9][a-z0-9-]{0,26}$/);
+/** 群 id：`room-` + 8 位 [a-z2-7]，随机生成，删除后不复用（docs/design.md 10.2）。 */
+export const RoomChatId = z.string().regex(/^room-[a-z2-7]{8}$/);
+export const ChatId = z.union([DmChatId, RoomChatId]);
+export const ROOM_MAX_MEMBERS = 6;
 export const EntityId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 /** bot 侧 outbox 消息 id：`<UTC YYYYMMDDTHHMMSS>.<9 位纳秒>Z-<16 位 hex>`，字典序即时间顺序（docs/design.md 4.2）。 */
 export const BotMsgId = z.string().regex(/^[0-9]{8}T[0-9]{6}\.[0-9]{9}Z-[0-9a-f]{16}$/);
@@ -49,6 +53,8 @@ export const Bot = z.object({
   terminal: z.string().nullable(),
   status: BotStatus,
   createdAt: z.string(),
+  /** 已用新版 brief 启动过，可以加入群（docs/design.md 10.10）；false 时界面提示「重启这个 bot 以启用群聊」 */
+  roomsEnabled: z.boolean(),
   ver: z.number(),
 });
 export type Bot = z.infer<typeof Bot>;
@@ -64,10 +70,7 @@ export type Machine = z.infer<typeof Machine>;
 export const FromKind = z.enum(['user', 'bot', 'system']);
 export type FromKind = z.infer<typeof FromKind>;
 
-export const Chat = z.object({
-  id: ChatId,
-  kind: z.literal('dm'),
-  botId: BotId,
+const ChatCommon = {
   title: z.string(),
   /** text 截断到 200 字 */
   lastMessage: z.object({ text: z.string(), ts: z.string(), fromKind: FromKind }).optional(),
@@ -75,12 +78,93 @@ export const Chat = z.object({
   readThroughSeq: z.number().int().nonnegative(),
   unread: z.number().int().nonnegative(),
   ver: z.number(),
+};
+
+export const DmChat = z.object({ id: DmChatId, kind: z.literal('dm'), botId: BotId, ...ChatCommon });
+export type DmChat = z.infer<typeof DmChat>;
+
+/**
+ * 一个回合的结果（docs/design.md 10.2）：
+ * spoke 回合内有 say/need 入库；passed 正常结束但没发言；busy 忙，被跳过（消息已暂存）；
+ * failed 终端结束/机器断线/出错/明确没送进去；timeout 20 分钟没结束；unknown 发送结果未知（不重发）。
+ */
+export const TurnResult = z.enum(['spoke', 'passed', 'busy', 'failed', 'timeout', 'unknown']);
+export type TurnResult = z.infer<typeof TurnResult>;
+
+/** 当前回合的阶段：等 bot 空闲 / 发提示 / 干活 / 等审批 / 拉取入库。 */
+export const TurnPhase = z.enum(['waiting', 'sending', 'working', 'blocked', 'collecting']);
+export type TurnPhase = z.infer<typeof TurnPhase>;
+
+/** 一次讨论（cycle）：最多 3 个轮次（round），每个轮次里候选成员各有一个回合（turn）。 */
+export const RoomCycle = z.object({
+  id: EntityId,
+  /** 开启这次讨论的第一条待处理用户消息 */
+  triggerMessageId: EntityId,
+  /** stopping：用户点了停止；superseding：来了新消息，当前回合结束后开新讨论 */
+  state: z.enum(['running', 'stopping', 'superseding']),
+  /** 开启时的成员快照；候选人 = 快照 ∩ 当前成员 */
+  members: z.array(BotId),
+  round: z.number().int().min(1).max(3),
+  /** 本次讨论计数的发言条数（say + need） */
+  spoken: z.number().int().nonnegative(),
+  current: z
+    .object({
+      botId: BotId,
+      phase: TurnPhase,
+      since: z.string(),
+      /** waiting 时的截止时间 */
+      waitUntil: z.string().optional(),
+    })
+    .nullable(),
+  /** 本轮还没轮到的成员（按顺序） */
+  queue: z.array(BotId),
+  /** 每个成员在本次讨论里最近一个回合的结果 */
+  results: z.record(z.string(), z.object({ result: TurnResult, at: z.string() })),
 });
+export type RoomCycle = z.infer<typeof RoomCycle>;
+
+export const RoomChat = z.object({
+  id: RoomChatId,
+  kind: z.literal('room'),
+  /** 群目标，可为空；写进每次回合提示 */
+  goal: z.string(),
+  /** 入群顺序，0–6 个（删 bot 后可能为 0） */
+  members: z.array(BotId).max(ROOM_MAX_MEMBERS),
+  /** 当前讨论；没有讨论时为 null */
+  cycle: RoomCycle.nullable(),
+  /** 已经交给 bot 处理过的讨论请求水位（讨论的第一个回合结束后推进） */
+  dispatchedThroughSeq: z.number().int().nonnegative(),
+  /** seq > dispatchedThroughSeq 的讨论请求条数；cycle 为 null 且 > 0 时显示「继续讨论」 */
+  pendingUserCount: z.number().int().nonnegative(),
+  ...ChatCommon,
+});
+export type RoomChat = z.infer<typeof RoomChat>;
+
+export const Chat = z.discriminatedUnion('kind', [DmChat, RoomChat]);
 export type Chat = z.infer<typeof Chat>;
 
 /** delivered 只表示「已送入终端」，不代表 Agent 已读。 */
 export const Delivery = z.enum(['queued', 'sending', 'delivered', 'failed', 'unknown']);
 export type Delivery = z.infer<typeof Delivery>;
+
+export const NEED_MAX_OPTIONS = 6;
+export const NeedCard = z.object({
+  /** ≤ 300 字 */
+  question: z.string().max(300),
+  /** 2–6 个，每个 ≤ 100 字、单行 */
+  options: z.array(z.string().min(1).max(100)).min(2).max(NEED_MAX_OPTIONS),
+  answer: z
+    .object({
+      /** 选中的选项原文；自由回答时为 null */
+      option: z.string().nullable(),
+      text: z.string().optional(),
+      /** 回答这张卡片的用户消息 */
+      messageId: EntityId,
+      answeredAt: z.string(),
+    })
+    .optional(),
+});
+export type NeedCard = z.infer<typeof NeedCard>;
 
 export const Message = z.object({
   id: EntityId,
@@ -92,8 +176,8 @@ export const Message = z.object({
   ts: z.string(),
   from: z.object({ kind: FromKind, id: z.string().optional() }),
   trust: Trust,
-  /** notice：Server 的系统提示（bot 启动、断线、审批结果……） */
-  type: z.enum(['text', 'notice']),
+  /** notice：Server 的系统提示（bot 启动、断线、审批结果……）；need：bot 发出的决策卡片 */
+  type: z.enum(['text', 'notice', 'need']),
   /** Markdown */
   text: z.string(),
   /** 用户消息的幂等键（前端生成） */
@@ -106,6 +190,16 @@ export const Message = z.object({
   delivery: Delivery.optional(),
   /** failed / unknown 的原因 */
   deliveryNote: z.string().optional(),
+  /** Server 解析出的被 @ 的 botId（@全体 已展开）；前端据此高亮 */
+  mentions: z.array(BotId).optional(),
+  /** 回答决策卡片 → need 消息 id；审批附言 → `approval:<id>` */
+  replyTo: z.string().optional(),
+  /** type = need */
+  need: NeedCard.optional(),
+  /** bot 发往已退出/已删除的群的消息转进它的 DM 时，记原群 id */
+  redirectedFrom: RoomChatId.optional(),
+  /** 群里 bot 消息的回合关联；current=false 表示迟到或历史回合的消息（不计数、不影响发言资格） */
+  turn: z.object({ cycleId: z.string(), turnId: z.string(), current: z.boolean() }).optional(),
 });
 export type Message = z.infer<typeof Message>;
 

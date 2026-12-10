@@ -1,4 +1,5 @@
-// 真机冒烟：用真实 herdr-core 起两个测试 bot（本机 + 一台 hc machine），各问一句，等 crew say 回来，然后删除清理。
+// 真机冒烟：用真实 herdr-core 起两个测试 bot（本机 + 一台 hc machine），各问一句，等 crew say 回来；
+// 再建一个群跑一次讨论（两人各说一句）、一张决策卡片（回答后提问者接着说），然后删除清理。
 // 用法：node scripts/real-smoke.ts [machine]     （默认 agent103）
 // 只起 crew-test-* 终端，用临时 CREW_HOME，结束时删除 bot（kill + rm 终端、清 outbox）。
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -57,7 +58,7 @@ async function autoApprove(a: Approval): Promise<void> {
     `审批卡片 ${a.kind}「${a.title}」source=${a.source ?? '-'} command=${JSON.stringify(a.command ?? '').slice(0, 100)} options=${a.options.map((o) => o.label).join(' | ')}（屏幕已存到数据目录）`,
   );
   let opt = a.options.find((o) => /trust this folder/i.test(o.label));
-  if (!opt && a.command?.includes('.crew/bin/crew say')) opt = a.options.find((o) => o.label === 'Yes');
+  if (!opt && /\.crew\/bin\/crew (say|pass|need) /.test(a.command ?? '')) opt = a.options.find((o) => o.label === 'Yes');
   if (!opt) opt = a.options.find((o) => o.allowsNote) ?? a.options.find((o) => /^no/i.test(o.label));
   if (!opt) return log('没有可选的选项，跳过');
   const r = await crew.resolveApproval(a.id, opt.id, undefined).catch((err) => ({ state: `error ${String(err)}` }));
@@ -120,6 +121,36 @@ try {
         .join(' / ')}`,
     );
   }
+
+  // ---- 群聊 ----
+  const room = await crew.createRoom({ title: '冒烟测试群', goal: '验证群聊轮流发言', members: ['test-local', 'test-remote'] });
+  const roomMsgs = () => crew.chats.page(room.id, undefined, 200).messages;
+  const roomIdle = () => (crew.chats.get(room.id) as { cycle: unknown }).cycle === null;
+  await crew.sendUserMessage(
+    room.id,
+    '冒烟测试：@test-local 用 crew say 在群里说一句「A」，@test-remote 再用 crew say 在群里说一句「B」。只说这一句，不要做其他事。',
+    'smoke-room-1',
+  );
+  await until('群里两人各说一句', () => roomIdle() && roomMsgs().some((m) => m.text.startsWith('讨论结束')), 300_000);
+  const said = roomMsgs().filter((m) => m.from.kind === 'bot');
+  log(`群消息：${said.map((m) => `${m.from.id}(${m.turn?.current ? '本回合' : '迟到'})：${m.text}`).join(' / ')}`);
+  if (said.length < 2 || said[0]!.from.id !== 'test-local' || !said.some((m) => m.from.id === 'test-remote')) throw new Error('群里发言顺序或人数不对');
+  log('✅ 群聊轮流发言');
+
+  await crew.sendUserMessage(
+    room.id,
+    '冒烟测试：@test-local 用 crew need 在群里发一张决策卡片，问题「选哪个」，选项「甲」和「乙」，发完就结束，不要做其他事。',
+    'smoke-room-2',
+  );
+  await until('决策卡片', () => roomMsgs().some((m) => m.type === 'need'), 300_000);
+  const need = roomMsgs().find((m) => m.type === 'need')!;
+  log(`决策卡片：${need.need?.question} [${need.need?.options.join(' | ')}]`);
+  await until('讨论因决策卡片结束', roomIdle, 300_000);
+  const ans = await crew.answerNeed(room.id, need.id, { option: need.need!.options.at(-1)!, clientId: 'smoke-ans' });
+  await until('提问者收到回答后发言', () => roomMsgs().some((m) => m.from.id === 'test-local' && m.seq > ans.answer.seq && m.type === 'text'), 300_000);
+  log(`✅ 决策卡片：回答后 test-local 说「${roomMsgs().find((m) => m.from.id === 'test-local' && m.seq > ans.answer.seq)!.text}」`);
+  await until('讨论结束', roomIdle, 300_000);
+  await crew.deleteRoom(room.id);
   ok = true;
 } catch (e) {
   log(`❌ ${String(e)}`);
