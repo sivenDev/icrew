@@ -1,0 +1,20 @@
+{
+  "name": "crew",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.30.3",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "dev:fake": "pnpm --filter @crew/server dev:fake",
+    "format": "prettier --write \"packages/{shared,server,cli}/**/*.{ts,js,json}\" --ignore-path .gitignore",
+    "smoke:real": "pnpm --filter @crew/server smoke:real"
+  },
+  "devDependencies": {
+    "prettier": "^3.6.0"
+  }
+}

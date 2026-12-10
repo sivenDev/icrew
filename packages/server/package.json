@@ -1,0 +1,30 @@
+{
+  "name": "@crew/server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "crew-server": "./dist/main.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "dev": "node --watch src/main.ts serve",
+    "dev:fake": "node --watch src/main.ts serve --fake",
+    "smoke:real": "node scripts/real-smoke.ts",
+    "start": "node src/main.ts serve"
+  },
+  "dependencies": {
+    "@crew/cli": "workspace:*",
+    "@crew/shared": "workspace:*",
+    "@hono/node-server": "^2.1.11",
+    "hono": "^5.0.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

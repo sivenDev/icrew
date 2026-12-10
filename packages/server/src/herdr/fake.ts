@@ -1,0 +1,534 @@
+// 内存里的 herdr-core + 执行机器文件系统（docs/design.md 7.2）。用于单元测试和 `pnpm dev:fake`。
+// 模拟的 Agent：启动后 idle；收到用户消息 → working → 往 outbox 写一条回声并提醒 Server → done。
+// `/fake …` 指令由 Server 在进投递队列之前拦截，调用 control()。
+import { randomBytes } from 'node:crypto';
+import path from 'node:path';
+import type { MachineOps, ReadOutcome } from './machine-ops.ts';
+import {
+  HcError,
+  type ExecResult,
+  type HcEvent,
+  type HcMachine,
+  type HcStatus,
+  type HcTerminal,
+  type HerdrClient,
+  type RunOptions,
+  type SendResult,
+} from './types.ts';
+
+export const FAKE_LOCAL = 'fakehost';
+export const FAKE_REMOTE = 'fake-remote';
+const HOME = '/home/fake';
+
+const PERMISSION_SCREEN = `
+⏺ Bash(docker compose -p demo-smoke down -v)
+
+${'─'.repeat(100)}
+ Bash command · from the backend agent
+ Tear down the smoke-test stack
+ ${'╌'.repeat(80)}
+   cd /srv/demo && P=demo-smoke
+   docker compose -p $P down -v 2>&1 | tail -1
+   rm -rf /tmp/demo-smoke
+ ${'╌'.repeat(80)}
+ This shell -c script runs rm and could remove files outside the project.
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don’t ask again for: docker compose -p demo-smoke down
+   3. No
+
+ Esc to cancel · Tab to amend
+`;
+
+const QUESTION_SCREEN = `
+${'─'.repeat(100)}
+ ☐ 方案
+
+用哪个方案？
+
+❯ 1. 方案 A
+     改动小，先修主路径
+  2. 方案 B
+     顺便重构
+  3. Type something.
+${'─'.repeat(100)}
+  4. Chat about this
+
+Enter to select · ↑/↓ to navigate · Esc to cancel
+`;
+
+const UNKNOWN_SCREEN = `
+${'─'.repeat(100)}
+ Some new dialog we do not recognise yet
+
+ Press the right key to continue
+
+ Enter to confirm · Esc to cancel
+`;
+
+const TRUST_SCREEN = `
+${'─'.repeat(100)}
+ Accessing workspace:
+
+ /srv/new-project
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this
+ folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+`;
+
+const IDLE_SCREEN = `
+${'─'.repeat(100)}
+❯
+${'─'.repeat(100)}
+  [fake] ⏵⏵ auto mode on
+`;
+
+const LONG_MD = `## 修复报告
+
+改了 3 个文件：
+
+| 文件 | 改动 |
+|---|---|
+| \`src/a.ts\` | 修复空指针 |
+| \`src/b.ts\` | 补测试 |
+
+\`\`\`ts
+export function add(a: number, b: number) {
+  return a + b; // 这里原来写成了 a - b
+}
+\`\`\`
+
+详情见 [设计文档](https://example.com/design)。危险链接不该可点：[x](javascript:alert(1))。
+
+<script>alert('xss')</script>
+`;
+
+interface FakeTerm {
+  address: string;
+  machine: string | null;
+  name: string;
+  labels: Record<string, string>;
+  env: Record<string, string>;
+  cwd: string;
+  state: 'live' | 'finished';
+  status: HcStatus | null;
+  statusMs: number | null;
+  turn: number;
+  exitCode: number | null;
+  screen: string;
+  /** 目录信任框：status 为 null、要用 down+enter 选「信任」 */
+  trustPending: boolean;
+  noNotify: boolean;
+  timers: Set<NodeJS.Timeout>;
+}
+
+export interface FakeOptions {
+  /** 模拟 Agent 处理一条消息的时间 */
+  workMs?: number;
+  /** 起终端后多久报 idle */
+  bootMs?: number;
+}
+
+export class FakeHerdr implements HerdrClient {
+  readonly fs = new Map<string, Map<string, string>>();
+  readonly sent: { terminal: string; text: string }[] = [];
+  readonly keysPressed: { terminal: string; keys: string[] }[] = [];
+  private terms = new Map<string, FakeTerm>();
+  private online = new Map<string, boolean>([[FAKE_REMOTE, true]]);
+  private subs = new Set<{ labels: Record<string, string>; fn: (e: HcEvent) => void }>();
+  private seq = 0;
+  /** Server 注入：模拟 crew 脚本的 notify */
+  onNotify: (botId: string, token: string) => void = () => {};
+  private readonly workMs: number;
+  private readonly bootMs: number;
+
+  constructor(opts: FakeOptions = {}) {
+    this.workMs = opts.workMs ?? 1500;
+    this.bootMs = opts.bootMs ?? 300;
+  }
+
+  // ---------- HerdrClient ----------
+  async localName(): Promise<string> {
+    return FAKE_LOCAL;
+  }
+
+  async machines(): Promise<HcMachine[]> {
+    return [...this.online].map(([name, online]) => ({ name, online }));
+  }
+
+  async run(o: RunOptions): Promise<HcTerminal> {
+    this.checkMachine(o.on);
+    for (const t of this.terms.values())
+      if (t.name === o.name && t.state === 'live' && t.machine === o.on) throw new HcError('name_taken', `name ${o.name} in use`);
+    const id = `t${(++this.seq).toString(36)}`;
+    const address = o.on ? `${o.on}/${id}` : id;
+    const t: FakeTerm = {
+      address,
+      machine: o.on,
+      name: o.name,
+      labels: { ...o.labels },
+      env: { ...o.env },
+      cwd: o.cwd,
+      state: 'live',
+      status: null,
+      statusMs: null,
+      turn: 0,
+      exitCode: null,
+      screen: '',
+      trustPending: o.cwd.includes('trust'),
+      noNotify: false,
+      timers: new Set(),
+    };
+    this.terms.set(address, t);
+    this.emit({ type: 'created', terminal: this.view(t) }, t);
+    if (t.trustPending) {
+      t.screen = TRUST_SCREEN;
+    } else {
+      this.later(t, this.bootMs, () => this.setStatus(t, { state: 'idle', msg: '' }, IDLE_SCREEN));
+    }
+    return this.view(t);
+  }
+
+  async send(terminal: string, text: string): Promise<SendResult> {
+    const t = this.live(terminal);
+    if (t.status?.state === 'blocked') throw new HcError('blocked', 'program is blocked');
+    this.sent.push({ terminal, text });
+    if (t.status === null) {
+      // 和真实情况一样：在信任框里打字回车 = 选当前高亮的「No, exit」
+      if (t.trustPending) this.finish(t, 1);
+      return { turn: t.turn, status: null, started: null };
+    }
+    const before = t.status.state;
+    this.setStatus(t, { state: 'working', msg: '处理中' });
+    const isBrief = text.includes('<crew-brief');
+    this.later(t, isBrief ? Math.min(this.workMs, 200) : this.workMs, () => {
+      if (!isBrief) this.writeOutbox(t, `收到：${extractUserText(text).slice(0, 500)}`);
+      this.endTurn(t);
+    });
+    return { turn: t.turn, status: before, started: true };
+  }
+
+  async keys(terminal: string, keys: string[]): Promise<{ turn: number; status: string | null }> {
+    const t = this.live(terminal);
+    this.keysPressed.push({ terminal, keys });
+    if (t.trustPending) {
+      if (keys.join(',') === 'down,enter') {
+        t.trustPending = false;
+        this.later(t, this.bootMs, () => this.setStatus(t, { state: 'idle', msg: '' }, IDLE_SCREEN));
+      } else if (keys.at(-1) === 'enter') {
+        this.finish(t, 1);
+      }
+      return { turn: t.turn, status: null };
+    }
+    if (t.status?.state === 'blocked') {
+      this.setStatus(t, { state: 'working', msg: '继续' }, IDLE_SCREEN);
+      this.later(t, Math.min(this.workMs, 500), () => this.endTurn(t));
+    }
+    return { turn: t.turn, status: t.status?.state ?? null };
+  }
+
+  async interrupt(terminal: string): Promise<{ outcome: string }> {
+    const t = this.live(terminal);
+    for (const x of t.timers) clearTimeout(x);
+    t.timers.clear();
+    this.setStatus(t, { state: 'idle', msg: '' }, IDLE_SCREEN);
+    return { outcome: 'stopped' };
+  }
+
+  async read(terminal: string): Promise<{ text: string; complete: boolean }> {
+    const t = this.find(terminal);
+    return { text: t.screen, complete: true };
+  }
+
+  async get(terminal: string): Promise<HcTerminal> {
+    return this.view(this.find(terminal));
+  }
+
+  async list(labels: Record<string, string>): Promise<HcTerminal[]> {
+    return [...this.terms.values()].filter((t) => this.visible(t) && matches(t.labels, labels)).map((t) => this.view(t));
+  }
+
+  async kill(terminal: string): Promise<void> {
+    const t = this.find(terminal);
+    if (t.state === 'live') this.finish(t, null);
+  }
+
+  async rm(terminal: string): Promise<void> {
+    const t = this.find(terminal);
+    if (t.state === 'live') throw new HcError('live', 'terminal is still running');
+    this.terms.delete(t.address);
+    this.emit({ type: 'removed', address: t.address }, t);
+  }
+
+  async exec(): Promise<ExecResult> {
+    throw new HcError('unsupported', 'FakeHerdr 不支持 exec；用 FakeMachineOps');
+  }
+
+  async writeFile(on: string | null, p: string, data: Buffer): Promise<void> {
+    this.checkMachine(on);
+    this.fsOf(on).set(p, data.toString('utf8'));
+  }
+
+  async readFile(on: string | null, p: string): Promise<{ text: string; complete: boolean }> {
+    this.checkMachine(on);
+    const v = this.fsOf(on).get(p);
+    if (v === undefined) throw new HcError('not_found', `${p} not found`);
+    if (v.includes('\u0000')) throw new HcError('not_text', `${p} is not text`);
+    return { text: v, complete: true };
+  }
+
+  subscribe(labels: Record<string, string>, fn: (e: HcEvent) => void): () => void {
+    const sub = { labels, fn };
+    this.subs.add(sub);
+    queueMicrotask(() =>
+      fn({ type: 'snapshot', terminals: [...this.terms.values()].filter((t) => this.visible(t) && matches(t.labels, labels)).map((t) => this.view(t)) }),
+    );
+    return () => this.subs.delete(sub);
+  }
+
+  async close(): Promise<void> {
+    for (const t of this.terms.values()) for (const x of t.timers) clearTimeout(x);
+    this.subs.clear();
+  }
+
+  // ---------- 控制（/fake 指令、测试） ----------
+  /** 返回给用户看的说明；未知指令返回 null */
+  control(terminal: string, cmd: string): string | null {
+    // 不检查机器在线：离线时也要能 /fake online
+    const t = this.terms.get(terminal);
+    if (!t) return '找不到这个 bot 的终端';
+    switch (cmd) {
+      case 'block':
+        this.setStatus(t, { state: 'blocked', kind: 'permission', msg: '等待批准' }, PERMISSION_SCREEN);
+        return '已进入权限审批（Bash 命令）';
+      case 'question':
+        this.setStatus(t, { state: 'blocked', kind: 'question', msg: '等待回答' }, QUESTION_SCREEN);
+        return '已进入提问';
+      case 'unknown':
+        this.setStatus(t, { state: 'blocked', kind: null, msg: '' }, UNKNOWN_SCREEN);
+        return '已进入无法解析的提示框';
+      case 'auth':
+        this.setStatus(t, { state: 'blocked', kind: 'auth', msg: '需要登录' }, '\n Please run /login\n');
+        return '已进入需要登录';
+      case 'unblock':
+        this.setStatus(t, { state: 'idle', msg: '' }, IDLE_SCREEN);
+        return '已解除';
+      case 'error':
+        this.setStatus(t, { state: 'error', msg: 'API Error: 403 Request not allowed' });
+        return '已进入 error';
+      case 'offline':
+      case 'online': {
+        if (!t.machine) return '这个 bot 在 Server 本机，不能模拟断线';
+        this.setOnline(t.machine, cmd === 'online');
+        return cmd === 'online' ? `${t.machine} 已恢复` : `${t.machine} 已断线`;
+      }
+      case 'long':
+        this.writeOutbox(t, LONG_MD);
+        return '已写入一条长 Markdown';
+      case 'nonotify':
+        t.noNotify = true;
+        return '下一条回声只写 outbox、不提醒 Server';
+      case 'badfile':
+        this.fsOf(t.machine).set(path.join(HOME, '.crew/outbox', t.labels['crew.bot'] ?? 'x', `${idNow()}.msg`), 'garbage without header');
+        this.writeOutbox(t, '坏文件之后的正常消息');
+        return '已放入一个坏文件和一条正常消息';
+      case 'exit':
+        this.finish(t, 1);
+        return '终端已退出';
+      default:
+        return null;
+    }
+  }
+
+  setOnline(machine: string, online: boolean): void {
+    this.online.set(machine, online);
+    if (online) {
+      for (const s of this.subs)
+        s.fn({ type: 'snapshot', terminals: [...this.terms.values()].filter((t) => this.visible(t) && matches(t.labels, s.labels)).map((t) => this.view(t)) });
+    }
+  }
+
+  terminal(address: string): HcTerminal {
+    return this.view(this.find(address));
+  }
+
+  // ---------- 内部 ----------
+  private writeOutbox(t: FakeTerm, body: string): void {
+    const bot = t.env.CREW_BOT;
+    if (!bot) return;
+    const chat = `dm-${bot}`;
+    const file = path.join(HOME, '.crew/outbox', bot, `${idNow()}.msg`);
+    this.fsOf(t.machine).set(file, `chat: ${chat}\nts: ${new Date().toISOString()}\n\n${body}`);
+    if (t.noNotify) {
+      t.noNotify = false;
+      return;
+    }
+    if (t.machine === null || this.online.get(t.machine)) this.onNotify(bot, t.env.CREW_TOKEN ?? '');
+  }
+
+  private endTurn(t: FakeTerm): void {
+    t.turn++;
+    this.setStatus(t, { state: 'done', msg: '' }, IDLE_SCREEN);
+    this.emit({ type: 'turn', address: t.address, turn: t.turn }, t);
+  }
+
+  private finish(t: FakeTerm, code: number | null): void {
+    for (const x of t.timers) clearTimeout(x);
+    t.timers.clear();
+    t.state = 'finished';
+    t.exitCode = code;
+    t.status = null;
+    this.emit({ type: 'finished', address: t.address, exitCode: code, reason: code === null ? 'killed' : 'exited' }, t);
+  }
+
+  private setStatus(t: FakeTerm, status: HcStatus, screen?: string): void {
+    if (t.state !== 'live') return;
+    t.status = status;
+    t.statusMs = Date.now();
+    if (screen !== undefined) t.screen = screen;
+    this.emit({ type: 'status', address: t.address, status, statusMs: t.statusMs }, t);
+  }
+
+  private later(t: FakeTerm, ms: number, fn: () => void): void {
+    const x = setTimeout(() => {
+      t.timers.delete(x);
+      if (t.state === 'live') fn();
+    }, ms);
+    t.timers.add(x);
+  }
+
+  private emit(e: HcEvent, t: FakeTerm): void {
+    if (!this.visible(t)) return;
+    for (const s of this.subs) if (matches(t.labels, s.labels)) s.fn(e);
+  }
+
+  private visible(t: FakeTerm): boolean {
+    return t.machine === null || this.online.get(t.machine) === true;
+  }
+
+  private checkMachine(on: string | null): void {
+    if (on === null) return;
+    if (!this.online.has(on)) throw new HcError('machine_unknown', `no machine ${on}`);
+    if (!this.online.get(on)) throw new HcError('unavailable', `${on} is not connected`);
+  }
+
+  private find(terminal: string): FakeTerm {
+    const t = this.terms.get(terminal) ?? [...this.terms.values()].find((x) => x.name === terminal);
+    if (!t) throw new HcError('not_found', `no terminal ${terminal}`);
+    if (!this.visible(t)) throw new HcError('unavailable', `${t.machine} is not connected`);
+    return t;
+  }
+
+  private live(terminal: string): FakeTerm {
+    const t = this.find(terminal);
+    if (t.state !== 'live') throw new HcError('finished', 'terminal has finished');
+    return t;
+  }
+
+  private view(t: FakeTerm): HcTerminal {
+    return {
+      address: t.address,
+      name: t.name,
+      labels: { ...t.labels },
+      cwd: t.cwd,
+      state: t.state,
+      status: t.status ? { ...t.status } : null,
+      statusMs: t.statusMs,
+      turn: t.turn,
+      exitCode: t.exitCode,
+    };
+  }
+
+  fsOf(on: string | null): Map<string, string> {
+    const key = on ?? FAKE_LOCAL;
+    let m = this.fs.get(key);
+    if (!m) this.fs.set(key, (m = new Map()));
+    return m;
+  }
+}
+
+/** 基于 FakeHerdr 内存文件系统的 MachineOps */
+export class FakeMachineOps implements MachineOps {
+  private readonly hc: FakeHerdr;
+  constructor(hc: FakeHerdr) {
+    this.hc = hc;
+  }
+
+  async home(on: string | null): Promise<string> {
+    await this.hc.machines().then((ms) => {
+      if (on && !ms.find((m) => m.name === on)?.online) throw new HcError('unavailable', `${on} is not connected`);
+    });
+    return HOME;
+  }
+
+  async installExecutable(on: string | null, p: string, content: string): Promise<void> {
+    await this.hc.writeFile(on, p, Buffer.from(content));
+  }
+
+  async listFiles(on: string | null, dir: string): Promise<string[]> {
+    await this.home(on);
+    const prefix = dir.endsWith('/') ? dir : dir + '/';
+    return [...this.hc.fsOf(on).keys()].filter((k) => k.startsWith(prefix) && !k.slice(prefix.length).includes('/')).map((k) => k.slice(prefix.length));
+  }
+
+  async readText(on: string | null, p: string): Promise<ReadOutcome> {
+    try {
+      return { ok: true, text: (await this.hc.readFile(on, p)).text };
+    } catch (e) {
+      if (e instanceof HcError && (e.kind === 'not_found' || e.kind === 'not_text')) return { ok: false, reason: e.kind };
+      throw e;
+    }
+  }
+
+  async removeFiles(on: string | null, paths: string[]): Promise<void> {
+    await this.home(on);
+    for (const p of paths) this.hc.fsOf(on).delete(p);
+  }
+
+  async reject(on: string | null, p: string): Promise<void> {
+    await this.home(on);
+    const fs = this.hc.fsOf(on);
+    const v = fs.get(p);
+    if (v === undefined) return;
+    fs.delete(p);
+    fs.set(path.join(path.dirname(p), 'rejected', path.basename(p)), v);
+  }
+
+  async removeDir(on: string | null, dir: string): Promise<void> {
+    await this.home(on);
+    const prefix = dir.endsWith('/') ? dir : dir + '/';
+    for (const k of [...this.hc.fsOf(on).keys()]) if (k.startsWith(prefix)) this.hc.fsOf(on).delete(k);
+  }
+}
+
+function matches(have: Record<string, string>, want: Record<string, string>): boolean {
+  return Object.entries(want).every(([k, v]) => have[k] === v);
+}
+
+let lastIdNs = 0n;
+/** 和 crew.sh 同格式的 id，保证同进程内严格递增 */
+function idNow(): string {
+  let ns = BigInt(Date.now()) * 1_000_000n;
+  if (ns <= lastIdNs) ns = lastIdNs + 1n;
+  lastIdNs = ns;
+  const d = new Date(Number(ns / 1_000_000n));
+  const stamp = d.toISOString().replace(/[-:]/g, '').slice(0, 15);
+  const frac = (ns % 1_000_000_000n).toString().padStart(9, '0');
+  return `${stamp}.${frac}Z-${randomBytes(8).toString('hex')}`;
+}
+
+/** 从 <crew-message> 包装里取出用户原文（回声用） */
+function extractUserText(text: string): string {
+  const m = /\n---\n([\s\S]*)\n<\/crew-message>/u.exec(text);
+  return (m ? m[1]! : text).replace(/&lt;\/crew-message/gu, '</crew-message');
+}

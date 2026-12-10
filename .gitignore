@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.DS_Store
+*.log
+# 本机生成、不进 git
+.claude/settings.local.json
+CLAUDE.local.md
+.mcp.json
+.crew/
